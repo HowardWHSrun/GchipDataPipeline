@@ -4,6 +4,7 @@ How the lab records, names, uploads and processes G-chip recordings, written so 
 
 - **AI agents:** read [AGENTS.md](AGENTS.md) first. Its rules are binding.
 - **Names:** [NAMING.md](NAMING.md). Every recording is named by `tools/gchip.py`, never by hand.
+- **Uploading:** always through the upload interview (below).
 - **Steps:** [PIPELINE.md](PIPELINE.md), from planning a session to shared results.
 
 ## Where things live
@@ -14,19 +15,33 @@ How the lab records, names, uploads and processes G-chip recordings, written so 
 | Code, rules, registries, stimulation patterns, the catalog of every recording | this repository |
 | Figures and reports for others | the shared Drive or Box folder |
 
-## Quick start
+## Uploading recordings
+
+Record with Trodes or Lab Tools as usual, with any file name. Then upload one of two ways; both ask
+the same questions and show the new names before anything is copied.
+
+**Ask an AI agent.** Say "upload today's recordings in ~/LabTools_recordings". Claude runs the
+`gchip-upload` skill; other agents follow [AGENTS.md](AGENTS.md). Either way the agent asks who ran
+it, which animal and device, the system, stimulation, other experiments, reference wiring and
+software, shows the list of new names, and uploads only after you say yes.
+
+**Or run it yourself:**
 
 ```bash
 git clone https://github.com/HowardWHSrun/GchipDataPipeline.git
 cd GchipDataPipeline
-python3 tools/gchip.py template > session.json        # fill this in before recording
-# record with Trodes or Lab Tools, then:
-python3 tools/gchip.py name   RECORDING --session session.json --dest DEST   # shows the new name
-python3 tools/gchip.py ingest RECORDING --session session.json --dest DEST --by INITIALS
-python3 tools/gchip.py check --dest DEST
+python3 tools/gchip.py upload ~/LabTools_recordings
 ```
 
-`DEST` is a mounted server folder or an rclone `remote:path`. Copy `config.local.example.json` to `config.local.json` to set it once (that file is never committed).
+Set the server once: copy `config.local.example.json` to `config.local.json` and fill in `dest`
+(a mounted server folder or an rclone `remote:path`) and your initials. That file is never committed.
+
+**Make Claude ask on every computer:** `python3 tools/gchip.py install-skill` copies the skill into
+`~/.claude/skills/`, so any Claude session on that computer (in any folder) runs the interview when
+asked to upload. Run it again after `git pull` to update it.
+
+What the tool refuses: a missing or unknown answer, a guessed start time, the same recording twice,
+recordings out of order, and any upload without the confirm code of the list you agreed to.
 
 Python 3.9 or newer, standard library only. Tests: `python3 -m unittest discover -s tests -v`.
 
@@ -35,7 +50,8 @@ Python 3.9 or newer, standard library only. Tests: `python3 -m unittest discover
 ```text
 AGENTS.md  CLAUDE.md      rules for AI agents (CLAUDE.md points to AGENTS.md)
 NAMING.md  PIPELINE.md    the naming scheme and the steps
-tools/gchip.py            name, upload, check
+.claude/skills/gchip-upload   the upload interview for Claude
+tools/gchip.py            upload (interview), find, ask, session, name, ingest, check, add
 registry/*.csv            the only allowed animals, devices, experiments, systems, steps, stimulation patterns
 stim_patterns/            every stimulation pattern ever sent, named by its content hash
 catalog/catalog.csv       one row per uploaded recording

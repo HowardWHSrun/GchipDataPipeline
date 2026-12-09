@@ -11,18 +11,28 @@ Everyone runs the same steps in the same order. Steps 1–5 happen for every rec
 
 | Step | Who | What happens | Command or tool | Status |
 |---|---|---|---|---|
-| 1 Plan | person | Fill `session.json` before recording: people, animal, device, system, reference wiring, experiments, stimulation pattern. | `python3 tools/gchip.py template > session.json` | ready |
+| 1 Plan | person | Know the answers the upload will ask: people, animal, device, reference wiring, stimulation pattern file, other experiments. | the questions: `gchip.py ask` | ready |
 | 2 Record | person | Record with Trodes or Lab Tools. Any file name is fine here; keep the `.info.json` / `.events.json` Lab Tools writes next to the recording. | Trodes, Lab Tools | ready |
-| 3 Upload | agent or person | Same day. Show the names, get a yes, then ingest: copy, check the copy (SHA-256), name, write `.meta.json`, add the catalog row. | `gchip.py name …` then `gchip.py ingest …` | ready |
+| 3 Upload | agent or person | Same day. The upload interview: find the files, ask the questions, write the session file, show the new names, upload after a yes (copy, SHA-256 check, `.meta.json`, catalog row). | `gchip.py upload` or the agent steps in AGENTS.md | ready |
 | 4 Check | agent | Whole tree and catalog follow the rules; commit and push the catalog. | `gchip.py check --dest …` | ready |
 | 5 QC | agent | Lost frames, mains pickup (60 Hz), flat or shorted channels, noise per shank. Output `derived/…/qc_<commit>/qc.json` + one figure. | to be added here | to build |
 
-Example for step 3:
+Step 3 by hand (a person at a terminal):
 
 ```bash
-python3 tools/gchip.py name   ~/LabTools_recordings/hsdata_20261210_140509.dat --session session.json --dest labserver:gchip_data
-python3 tools/gchip.py ingest ~/LabTools_recordings/hsdata_20261210_140509.dat --session session.json --dest labserver:gchip_data --by HW
-python3 tools/gchip.py check --dest labserver:gchip_data
+python3 tools/gchip.py upload ~/LabTools_recordings
+```
+
+Step 3 by an agent (each command's output tells it the next step):
+
+```bash
+python3 tools/gchip.py find ~/LabTools_recordings
+python3 tools/gchip.py ask FILES...                       # questions for the person
+python3 tools/gchip.py session FILES... --people HW,XR --animal r101 --device gc5-1 --system labtools-fpga \
+  --experiments none --reference "..." --software "..." --nostim
+python3 tools/gchip.py name   FILES... --session S --dest D   # list + confirm code: show it, ask
+python3 tools/gchip.py ingest FILES... --session S --dest D --confirm CODE
+python3 tools/gchip.py check --dest D
 ```
 
 `--dest` is a mounted folder (`/Volumes/…`, `Z:\…`) or any [rclone](https://rclone.org) remote (`remote:path`: SFTP to the lab server, Box, Google Drive). Put it in `config.local.json` to leave it out of commands. Data goes from the recording computer to the server directly; a second copy (Box or the server's backup) is made from the server.

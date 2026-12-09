@@ -6,11 +6,18 @@ never typed by hand. Rules: AGENTS.md. Scheme: NAMING.md. Steps: PIPELINE.md.
 
 Standard library only, Python 3.9 or newer.
 
-    python3 tools/gchip.py template                    # print a session.json to fill in
-    python3 tools/gchip.py name FILE --session S.json  # show the name, change nothing
-    python3 tools/gchip.py ingest FILE... --session S.json --dest DEST --by INITIALS
-    python3 tools/gchip.py check [--dest DEST]         # check registries, catalog, server tree
-    python3 tools/gchip.py parse NAME                  # split a name into its fields
+People:  python3 tools/gchip.py upload FOLDER           # asks the questions, shows the names, uploads
+
+Agents (the same interview, one step at a time; see AGENTS.md):
+    python3 tools/gchip.py find FOLDER                  # recordings there, grouped by day, what the files say
+    python3 tools/gchip.py ask FILE...                  # the questions to put to the person, with choices
+    python3 tools/gchip.py session FILE... --people ... # write the answers to a session file
+    python3 tools/gchip.py name FILE... --session S     # the names and a confirm code; changes nothing
+    python3 tools/gchip.py ingest FILE... --session S --confirm CODE   # only after the person says yes
+    python3 tools/gchip.py check [--dest DEST]          # registries, catalog and the server tree
+
+Also: add (a new animal, device, experiment or system a person named), install-skill
+(the Claude upload skill for every session on this computer), parse NAME, template.
 """
 from __future__ import annotations
 
@@ -27,7 +34,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-TOOL_VERSION = "1.0.0"
+TOOL_VERSION = "1.1.0"
 REPO = Path(__file__).resolve().parent.parent
 
 CODE = r"[a-z0-9]+(?:-[a-z0-9]+)*"
@@ -59,6 +66,12 @@ CATALOG_FIELDS = ["name", "session", "start", "animal", "device", "stim", "exper
                   "system", "run", "ext", "bytes", "sha256", "original_name", "path",
                   "uploaded_at", "uploaded_by", "tool_version"]
 PATTERN_FIELDS = ["pattern_id", "file", "sha256", "description", "added"]
+# Words in Lab Tools' .info.json "system" label -> system ID
+SYSTEM_LABELS = (("fpga board", "labtools-fpga"), ("spikegadgets", "labtools-sg"),
+                 ("simulat", "labtools-sim"))
+ADDABLE = {"animal": "animals", "device": "devices", "experiment": "experiments",
+           "system": "systems", "step": "steps"}
+RESERVED_IDS = {"none", "unk", "nostim"}
 
 
 class GchipError(Exception):
@@ -110,6 +123,34 @@ def append_csv(path: Path, fields: list, row: dict) -> None:
         if new:
             w.writeheader()
         w.writerow(row)
+
+
+def add_registry_row(repo: Path, kind: str, new_id: str, values: dict) -> dict:
+    """Add one animal, device, experiment, system or step that a person named."""
+    if kind not in ADDABLE:
+        raise GchipError(f"can add: {', '.join(ADDABLE)}")
+    reg = ADDABLE[kind]
+    path = repo / "registry" / f"{reg}.csv"
+    with path.open(newline="", encoding="utf-8") as f:
+        fields = csv.DictReader(f).fieldnames
+    if not CODE_RE.match(new_id) or new_id in RESERVED_IDS:
+        raise GchipError(f"{new_id!r}: IDs are short lower-case codes (letters, digits, '-'), "
+                         "not none/unk/nostim")
+    if new_id in load_registries(repo)[reg]:
+        raise GchipError(f"{new_id} is already in registry/{reg}.csv")
+    unknown = set(values) - set(fields[1:])
+    if unknown:
+        raise GchipError(f"registry/{reg}.csv has no column {', '.join(sorted(unknown))}; "
+                         f"columns: {', '.join(fields[1:])}")
+    missing = [c for c in fields[1:] if c != "notes" and not str(values.get(c, "")).strip()]
+    if missing:
+        raise GchipError(f"{kind} {new_id}: ask the person for {', '.join(missing)}")
+    row = {fields[0]: new_id, **{c: str(values.get(c, "")).strip() for c in fields[1:]}}
+    for v in row.values():
+        if "\n" in v:
+            raise GchipError("one line per value")
+    append_csv(path, fields, row)
+    return row
 
 
 # --------------------------------------------------------------------------- names
@@ -241,6 +282,69 @@ def session_folder(s: dict) -> str:
     return f"{dt.date.fromisoformat(s['date']):%Y%m%d}_{s['animal']}_{s['device']}"
 
 
+def build_session(files: list, regs: dict, people: list, animal: str, device: str, system: str,
+                  experiments: list, reference: str, software: str, stim_pattern=None,
+                  stim_desc=None, nostim=False, firmware="", notes="") -> dict:
+    """Turn the person's answers into a session.json. Facts in the files fill the rest."""
+    if not files:
+        raise GchipError("name the recordings this session covers")
+    facts = [detect(Path(f)) for f in files]
+    starts = [f["start"] for f in facts if f.get("start")]
+    if len(starts) != len(facts):
+        raise GchipError("a file has no start time; ask the person and pass --start when uploading")
+    if bool(nostim) == bool(stim_pattern):
+        raise GchipError("stimulation: answer either --nostim or --stim-pattern FILE")
+    stimulation = None
+    if stim_pattern:
+        ppath = Path(stim_pattern).expanduser().resolve()
+        if not ppath.is_file():
+            raise GchipError(f"stimulation pattern {stim_pattern} not found")
+        pid = pattern_id(ppath)
+        known = regs["stim_patterns"].get(pid)
+        desc = (stim_desc or (known or {}).get("description") or "").strip()
+        if not desc:
+            raise GchipError(f"pattern {pid} is new: ask the person for a one-line description")
+        stimulation = {"pattern_file": str(ppath), "pattern_id": pid, "description": desc}
+    gains = {json.dumps(f.get("gain"), sort_keys=True) for f in facts}
+    s = {
+        "schema": SESSION_SCHEMA,
+        "date": f"{min(starts):%Y-%m-%d}",
+        "people": [p.strip() for p in people if p.strip()],
+        "animal": animal, "device": device, "system": system,
+        "experiments": sorted(set(experiments)),
+        "reference": (reference or "").strip(),
+        "software": (software or "").strip(),
+        "firmware": (firmware or "").strip(),
+        "gain": facts[0].get("gain") if len(gains) == 1 else None,
+        "stimulation": stimulation,
+        "notes": (notes or "").strip(),
+    }
+    errs = validate_session(s, regs)
+    if errs:
+        raise GchipError("\n".join(errs))
+    return s
+
+
+def default_session_path(files: list, s: dict) -> Path:
+    return Path(files[0]).resolve().parent / f"{session_folder(s)}.session.json"
+
+
+def write_session(s: dict, path: Path, replace: bool = False) -> Path:
+    path = Path(path)
+    text = json.dumps(s, indent=2) + "\n"
+    if path.exists() and not replace:
+        try:
+            same = json.loads(path.read_text(encoding="utf-8")) == s
+        except ValueError:
+            same = False
+        if not same:
+            raise GchipError(f"{path} already holds different answers; show both to the person, "
+                             "and pass --replace only if they say the new answers are right")
+        return path
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
 # --------------------------------------------------------------------------- source files
 
 def sha256_file(path: Path) -> str:
@@ -282,6 +386,76 @@ def find_sidecars(src: Path) -> dict:
                 found[ext] = cand
                 break
     return found
+
+
+def _read_json(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def detect(src: Path) -> dict:
+    """What a recording and its sidecars already say, so the person is not asked twice."""
+    src = Path(src)
+    side = find_sidecars(src)
+    d = {"file": str(src), "name": src.name, "bytes": src.stat().st_size,
+         "sidecars": sorted(side), "start": None, "start_source": None,
+         "system": None, "system_source": None, "gain": None, "stim_pattern": None}
+    try:
+        d["start"], d["start_source"] = find_start(src)
+    except (GchipError, ValueError):
+        pass
+    ext = src.suffix.lower()
+    if ext == ".rec":
+        d["system"], d["system_source"] = "trodes", "file type .rec"
+    elif ext == ".pkt":
+        d["system"], d["system_source"] = "labtools-fpga", "file type .pkt (FPGA stream)"
+    elif src.name.startswith("SIMULATION_"):
+        d["system"], d["system_source"] = "labtools-sim", "Lab Tools names simulator files SIMULATION_"
+    info = _read_json(side[".info.json"]) if ".info.json" in side else {}
+    label = str(info.get("system") or "")
+    for words, sid in SYSTEM_LABELS:
+        if words in label.lower():
+            d["system"], d["system_source"] = sid, f'.info.json says "{label}"'
+            break
+    g = info.get("gain")
+    if isinstance(g, dict) and ("left" in g or "right" in g):
+        d["gain"] = {"left": g.get("left"), "right": g.get("right")}
+    events = _read_json(side[".events.json"]) if ".events.json" in side else {}
+    if events.get("pattern"):
+        d["stim_pattern"] = str(events["pattern"])
+    return d
+
+
+def find_recordings(paths: list, repo: Path = REPO) -> list:
+    """Recordings in the given files/folders (one level of sub-folders), oldest first."""
+    files = []
+    for p in map(Path, paths):
+        if p.is_file():
+            files.append(p)
+        elif p.is_dir():
+            for q in sorted(p.rglob("*")):
+                if (q.is_file() and q.suffix.lower() in RAW_EXTS and not q.name.startswith(".")
+                        and len(q.relative_to(p).parts) <= 2):
+                    files.append(q)
+        else:
+            raise GchipError(f"{p} not found")
+    done = {(r["original_name"], r["bytes"]): r["name"] for r in catalog_rows(repo)}
+    out = []
+    for f in files:
+        d = detect(f)
+        d["uploaded_as"] = done.get((f.name, str(d["bytes"])))
+        out.append(d)
+    out.sort(key=lambda d: (d["start"] is None, d["start"] or dt.datetime.min, d["name"]))
+    return out
+
+
+def size_text(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1000
 
 
 def pattern_id(path: Path) -> str:
@@ -435,7 +609,8 @@ def catalog_rows(repo: Path) -> list:
 
 def plan_one(src: Path, session: dict, session_path: Path, regs: dict, dest, repo: Path,
              stim_pattern=None, stim_desc=None, nostim=False, experiments=None,
-             start=None, run=None, dry_run=True) -> dict:
+             start=None, run=None, pending=()) -> dict:
+    """Work out one recording's name. Writes nothing."""
     ext = src.suffix.lower()
     if ext not in RAW_EXTS:
         raise GchipError(f"{src.name}: {ext} is not a recording type ({', '.join(RAW_EXTS)})")
@@ -445,19 +620,32 @@ def plan_one(src: Path, session: dict, session_path: Path, regs: dict, dest, rep
         raise GchipError(f"{src.name} started {start_dt:%Y-%m-%d} but session.json says {sdate}")
 
     stim_cfg = session["stimulation"]
+    new_pattern = None
     if nostim and stim_pattern:
         raise GchipError("give --nostim or --stim-pattern, not both")
     if nostim or (not stim_pattern and stim_cfg is None):
         stim = "nostim"
     else:
         if stim_pattern:
-            ppath = Path(stim_pattern)
+            ppath = Path(stim_pattern).expanduser()
         else:
             ppath = Path(stim_cfg["pattern_file"]).expanduser()
             if not ppath.is_absolute():
                 ppath = session_path.parent / ppath
-        desc = stim_desc or (stim_cfg or {}).get("description")
-        stim = "stim-" + register_pattern(repo, regs, ppath, desc, dry_run)
+        if not ppath.is_file():
+            raise GchipError(f"stimulation pattern {ppath} not found")
+        sha = sha256_file(ppath)
+        pid = "p" + sha[:6]
+        row = regs["stim_patterns"].get(pid)
+        if row and row["sha256"] != sha:
+            raise GchipError(f"pattern id {pid} already belongs to a different file; tell a person")
+        if not row:
+            desc = (stim_desc or (stim_cfg or {}).get("description") or "").strip()
+            if not desc:
+                raise GchipError(f"stimulation pattern {pid} is new: ask the person for a one-line "
+                                 "description (--stim-desc)")
+            new_pattern = {"path": ppath, "description": desc, "id": pid}
+        stim = "stim-" + pid
 
     exps = sorted(set(experiments if experiments else session["experiments"]))
     errs = experiment_errors(exps, regs, src.name)
@@ -471,10 +659,11 @@ def plan_one(src: Path, session: dict, session_path: Path, regs: dict, dest, rep
         m = NAME_RE.match(n)
         if m and m["ext"] in RAW_EXTS:
             existing.append(parse_name(n))
+    existing += list(pending)
     start_key = f"{start_dt:%Y%m%d-%H%M%S}"
     for e in existing:
         if e["start"] == start_key and e["system"] == session["system"]:
-            raise GchipError(f"{src.name} is already uploaded as {e['stem']}{e['ext']}")
+            raise GchipError(f"{src.name} is already uploaded (or listed twice) as {e['stem']}{e['ext']}")
     if run is None:
         later = [e for e in existing if e["start"] > start_key]
         if later:
@@ -483,8 +672,9 @@ def plan_one(src: Path, session: dict, session_path: Path, regs: dict, dest, rep
         run = max((e["run"] for e in existing), default=0) + 1
     name = build_name(start_dt, session["animal"], session["device"], stim, exps,
                       session["system"], int(run), ext)
-    errs = validate_name(name, regs) if not dry_run or stim == "nostim" else \
-        [e for e in validate_name(name, regs) if "stimulation pattern" not in e]
+    errs = validate_name(name, regs)
+    if new_pattern:
+        errs = [e for e in errs if "stimulation pattern" not in e]
     if errs:
         raise GchipError("\n".join(errs))
     stem = name[: -len(ext)]
@@ -492,7 +682,53 @@ def plan_one(src: Path, session: dict, session_path: Path, regs: dict, dest, rep
     return {"src": src, "name": name, "stem": stem, "ext": ext, "rel_dir": rel_dir,
             "session": sess, "start": start_dt, "start_source": how, "stim": stim,
             "experiments": exps, "run": int(run), "sidecars": sidecars,
-            "run_assumed": dest is None}
+            "new_pattern": new_pattern, "run_assumed": dest is None}
+
+
+def make_plans(items: list, session: dict, session_path: Path, regs: dict, dest, repo: Path) -> list:
+    """Plan a batch in recording order; runs count up across the batch. Writes nothing."""
+    keyed = []
+    for src, opts in items:
+        if not src.is_file():
+            raise GchipError(f"{src} is not a file")
+        keyed.append((find_start(src, opts.get("start"))[0], src, opts))
+    keyed.sort(key=lambda k: k[0])
+    plans = []
+    for _, src, opts in keyed:
+        p = plan_one(src, session, session_path, regs, dest, repo,
+                     pending=[parse_name(q["name"]) for q in plans], **opts)
+        plans.append(p)
+    return plans
+
+
+def confirm_code(plans: list, session: dict, dest_label) -> str:
+    """Six characters that change whenever anything in the shown plan changes."""
+    payload = {"session": session, "dest": dest_label,
+               "files": [[str(p["src"].resolve()), p["src"].stat().st_size, p["rel_dir"], p["name"],
+                          sorted(p["sidecars"]), (p["new_pattern"] or {}).get("description")]
+                         for p in plans]}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:6]
+
+
+def format_plan(plans: list, session: dict, dest_label, code: str) -> str:
+    lines = [f"Session folder  {plans[0]['rel_dir']}/" if plans else "Nothing to upload.",
+             f"  on            {dest_label or '(no destination given: run numbers assumed)'}",
+             f"  people {', '.join(session['people'])} · animal {session['animal']} · device "
+             f"{session['device']} · system {session['system']}",
+             f"  reference     {session['reference']}",
+             f"  software      {session['software']}", ""]
+    for p in plans:
+        side = ", ".join(p["sidecars"]) or "none"
+        lines += [f"  {p['src'].name}  ({size_text(p['src'].stat().st_size)}, start from "
+                  f"{p['start_source']}, sidecars: {side})",
+                  f"    -> {p['name']}"]
+        if p["new_pattern"]:
+            lines.append(f"       new stimulation pattern {p['new_pattern']['id']}: "
+                         f"\"{p['new_pattern']['description']}\" (added to registry/stim_patterns.csv)")
+    if plans:
+        lines += ["", f"Confirm code: {code}   (pass --confirm {code} to ingest only after the person "
+                  "says yes to this list)"]
+    return "\n".join(lines)
 
 
 def ingest_one(plan: dict, session: dict, dest, repo: Path, by: str) -> dict:
@@ -551,31 +787,420 @@ def ingest_one(plan: dict, session: dict, dest, repo: Path, by: str) -> dict:
     return row
 
 
-def ingest(files: list, session_path: Path, dest_spec: str, by: str, repo: Path = REPO,
-           dry_run: bool = False, **opts) -> list:
+def ingest(files: list, session_path: Path, dest_spec: str, by: str = None, repo: Path = REPO,
+           dry_run: bool = False, confirm: str = None, per_file: dict = None, **opts) -> list:
+    """dry_run: return the plans (each with its batch's 'confirm' code) and write nothing.
+    Otherwise upload, but only with the confirm code of the plan the person agreed to."""
     regs = load_registries(repo)
     session_path = Path(session_path)
     session = load_session(session_path)
     errs = validate_session(session, regs)
     if errs:
         raise GchipError("\n".join(errs))
-    if not dry_run and not (by and by.strip()):
-        raise GchipError("--by: say who is uploading (initials), e.g. --by HW")
+    by = (by or "").strip() or session["people"][0]
     dest = open_dest(dest_spec) if dest_spec else None
     if not dry_run and dest is None:
         raise GchipError("--dest: where the data goes (a mounted folder or an rclone remote:path)")
     srcs = [Path(f) for f in files]
-    for s in srcs:
-        if not s.is_file():
-            raise GchipError(f"{s} is not a file")
-    srcs.sort(key=lambda s: find_start(s, opts.get("start"))[0])
     if len(srcs) > 1 and (opts.get("start") or opts.get("run")):
-        raise GchipError("--start and --run apply to one file at a time")
-    results = []
-    for s in srcs:
-        plan = plan_one(s, session, session_path, regs, dest, repo, dry_run=dry_run, **opts)
-        results.append(plan if dry_run else ingest_one(plan, session, dest, repo, by))
-    return results
+        raise GchipError("--start and --run apply to one file at a time (use --for FILE start=...)")
+    per_file = per_file or {}
+    stray = set(per_file) - {s.name for s in srcs}
+    if stray:
+        raise GchipError(f"--for names files that are not in this upload: {', '.join(sorted(stray))}")
+    def run_opts(s):
+        o, pf = dict(opts), per_file.get(s.name, {})
+        if "stim_pattern" in pf:
+            o["nostim"] = False
+        if pf.get("nostim"):
+            o["stim_pattern"] = None
+        o.update(pf)
+        return o
+    items = [(s, run_opts(s)) for s in srcs]
+    plans = make_plans(items, session, session_path, regs, dest, repo)
+    code = confirm_code(plans, session, dest.label if dest else None)
+    for p in plans:
+        p["confirm"] = code
+    if dry_run:
+        return plans
+    if not confirm:
+        raise GchipError("no --confirm code. Run the upload interview first (AGENTS.md): ask the "
+                         "questions, run `gchip.py name` with the same files and options, show the "
+                         "list to the person, and pass --confirm <code> only after they say yes")
+    if confirm.strip().lower() != code:
+        raise GchipError(f"the plan is not the one that was shown (its code is now {code}); "
+                         "run `gchip.py name` again and show the new list to the person")
+    for p in plans:
+        if p["new_pattern"]:
+            np = p["new_pattern"]
+            register_pattern(repo, regs, np["path"], np["description"], dry_run=False)
+    return [ingest_one(p, session, dest, repo, by) for p in plans]
+
+
+def parse_for(pairs) -> dict:
+    """--for FILE SETTING (repeatable) -> {file name: options for that run}."""
+    out = {}
+    for fname, setting in pairs or []:
+        o = out.setdefault(Path(fname).name, {})
+        key, _, val = setting.partition("=")
+        if key == "nostim" and not val:
+            o["nostim"] = True
+        elif key == "stim" and val:
+            o["stim_pattern"] = val
+        elif key == "desc" and val:
+            o["stim_desc"] = val
+        elif key == "exp" and val:
+            o["experiments"] = val.split("+")
+        elif key == "start" and val:
+            o["start"] = val
+        elif key == "run" and val.isdigit():
+            o["run"] = int(val)
+        else:
+            raise GchipError(f"--for {fname} {setting}: use nostim, stim=PATTERN.csv, desc=TEXT, "
+                             "exp=a+b, start=YYYYMMDD-HHMMSS or run=N")
+    return out
+
+
+# --------------------------------------------------------------------------- upload interview
+# The one list of questions every upload asks. `upload` (people), `ask` (agents) and the
+# Claude /upload skill all use it. Answers go into the session file, so they reach the server.
+
+QUESTIONS = [
+    {"id": "people", "flag": "--people HW,XR", "kind": "list", "required": True,
+     "ask": "Who ran the session? Initials; the first person is responsible for the upload."},
+    {"id": "animal", "flag": "--animal ID", "kind": "choice", "registry": "animals", "required": True,
+     "ask": "Which animal? 'none' for bench or simulated data.",
+     "new": "a new animal: ask for its ID and species, then gchip.py add animal ID --set species=..."},
+    {"id": "device", "flag": "--device ID", "kind": "choice", "registry": "devices", "required": True,
+     "ask": "Which chip/probe assembly?",
+     "new": "a new device: ask for its ID, chip and probe, then "
+            "gchip.py add device ID --set chip=... --set probe=..."},
+    {"id": "system", "flag": "--system ID", "kind": "choice", "registry": "systems", "required": True,
+     "ask": "What recorded it?"},
+    {"id": "stimulation", "flag": "--nostim | --stim-pattern FILE.csv [--stim-desc TEXT]",
+     "kind": "stim", "required": True,
+     "ask": "Was stimulation delivered? No / yes, the same pattern in every run / it differs by run. "
+            "For a pattern: the CSV that was sent, and one line on what it does if it is new."},
+    {"id": "experiments", "flag": "--experiments a+b", "kind": "multi", "registry": "experiments",
+     "required": True,
+     "ask": "What else was going on (saline, a signal generator, a resistor load, ...)? "
+            "All that apply, or none."},
+    {"id": "per_run", "flag": "--for FILE nostim|stim=P.csv|exp=a+b (on name and ingest)",
+     "kind": "text", "required": True, "when": "more than one file",
+     "ask": "Was any run different from the rest (stimulation off, saline added, ...)? Which, and how?"},
+    {"id": "reference", "flag": "--reference TEXT", "kind": "text", "required": True,
+     "ask": "How were reference and ground wired?"},
+    {"id": "software", "flag": "--software TEXT", "kind": "text", "required": True,
+     "ask": "Which Lab Tools commit or Trodes version recorded it?"},
+    {"id": "notes", "flag": "--notes TEXT", "kind": "text", "required": False,
+     "ask": "Anything unusual: signal generator settings, anaesthesia, firmware, something that "
+            "happened during a run?"},
+]
+
+
+def registry_choices(regs: dict, reg: str) -> list:
+    out = []
+    for rid, row in regs[reg].items():
+        info = " · ".join(v for k, v in row.items() if k != next(iter(row)) and v)
+        out.append({"id": rid, "about": info})
+    return out
+
+
+def interview(files: list, regs: dict, by: str = None) -> dict:
+    """The questions for these recordings, with choices and what the files already answer."""
+    facts = [detect(Path(f)) for f in files]
+    systems = {f["system"] for f in facts}
+    patterns = [f["stim_pattern"] for f in facts]
+    qs = []
+    for q in QUESTIONS:
+        if q.get("when") == "more than one file" and len(facts) < 2:
+            continue
+        q = dict(q)
+        if q.get("registry"):
+            q["choices"] = registry_choices(regs, q["registry"])
+        if q["id"] == "people" and by:
+            q["suggested"], q["because"] = by, "config.local.json"
+        if q["id"] == "system" and len(systems) == 1 and None not in systems:
+            q["suggested"] = systems.pop()
+            q["because"] = facts[0]["system_source"]
+        if q["id"] == "stimulation" and any(patterns):
+            used = sorted({p for p in patterns if p})
+            q["suggested"] = used[0] if len(used) == 1 and all(patterns) else "differs by run"
+            q["because"] = ("Lab Tools noted pattern " + ", ".join(used) + " for "
+                            + ("every run" if all(patterns) else "some runs")
+                            + "; confirm it was actually sent")
+        qs.append(q)
+    return {"facts": facts, "questions": qs}
+
+
+def format_interview(iv: dict) -> str:
+    facts = iv["facts"]
+    lines = [f"Upload interview for {len(facts)} recording(s). What the files already say:"]
+    for f in facts:
+        bits = [f"start {f['start']:%Y-%m-%d %H:%M:%S} ({f['start_source']})" if f["start"]
+                else "NO START TIME: ask, then pass --for FILE start=YYYYMMDD-HHMMSS"]
+        if f["system"]:
+            bits.append(f"system {f['system']} ({f['system_source']})")
+        if f["gain"]:
+            bits.append(f"gain L{f['gain']['left']} R{f['gain']['right']}")
+        if f["stim_pattern"]:
+            bits.append(f"pattern noted: {Path(f['stim_pattern']).name}")
+        lines.append(f"  {f['name']}  {size_text(f['bytes'])}: " + ", ".join(bits))
+    lines += ["", "Ask the person every question below (AGENTS.md: never guess; confirm suggestions):"]
+    for i, q in enumerate(iv["questions"], 1):
+        req = "" if q["required"] else " (optional)"
+        lines.append(f"{i:2d}. {q['id']}{req}: {q['ask']}   [{q['flag']}]")
+        if q.get("choices"):
+            lines.append("      choices: " + "; ".join(
+                f"{c['id']}" + (f" ({c['about']})" if c["about"] else "") for c in q["choices"]))
+        if q.get("new"):
+            lines.append(f"      {q['new']}")
+        if q.get("suggested"):
+            lines.append(f"      suggested: {q['suggested']}  ({q['because']})")
+    lines += ["", "Then: gchip.py session FILES... <answers>  ->  gchip.py name FILES... --session S  "
+              "->  show the list and ask 'Upload these?'  ->  gchip.py ingest ... --confirm CODE  "
+              "->  gchip.py check --dest DEST  ->  commit and push catalog/ registry/ stim_patterns/"]
+    return "\n".join(lines)
+
+
+def format_found(found: list) -> str:
+    if not found:
+        return "No recordings (.rec .dat .pkt .bin .spikes) found."
+    lines, day = [], object()
+    for f in found:
+        d = f["start"].date() if f["start"] else None
+        if d != day:
+            day = d
+            n = sum(1 for g in found if (g["start"].date() if g["start"] else None) == d)
+            lines.append(f"{d or 'No start time'}  ({n} recording(s))")
+        status = f"already uploaded as {f['uploaded_as']}" if f["uploaded_as"] else "not uploaded"
+        when = f"{f['start']:%H:%M:%S}" if f["start"] else "--:--:--"
+        lines.append(f"  {when}  {f['name']}  {size_text(f['bytes'])}  "
+                     f"system {f['system'] or '?'}  {status}")
+    return "\n".join(lines)
+
+
+def _pick_numbers(text: str, n: int) -> list:
+    picked = set()
+    for part in text.replace(" ", "").split(","):
+        if not part:
+            continue
+        a, _, b = part.partition("-")
+        if not a.isdigit() or (b and not b.isdigit()):
+            raise ValueError(part)
+        lo, hi = int(a), int(b or a)
+        if not 1 <= lo <= hi <= n:
+            raise ValueError(part)
+        picked.update(range(lo, hi + 1))
+    if not picked:
+        raise ValueError(text)
+    return sorted(picked)
+
+
+def upload_wizard(paths: list, repo: Path = REPO, dest_spec: str = None, inp=input, out=print,
+                  git: bool = True) -> list:
+    """The interview for people at a terminal: the same questions, then the list, then a yes."""
+    regs = load_registries(repo)
+
+    def ask(prompt, default=None, allow_empty=False):
+        while True:
+            hint = f" [{default}]" if default else ""
+            ans = inp(f"{prompt}{hint}: ").strip()
+            if not ans and default is not None:
+                return default
+            if ans or allow_empty:
+                return ans
+            out("  (an answer is needed; type ? to stop and ask someone)")
+
+    def yes(prompt, default=False):
+        ans = inp(f"{prompt} [{'Y/n' if default else 'y/N'}]: ").strip().lower()
+        return default if not ans else ans.startswith("y")
+
+    def choose(q, default=None, multi=False):
+        reg = q["registry"]
+        opts = registry_choices(regs, reg)
+        out(q["ask"])
+        for i, c in enumerate(opts, 1):
+            out(f"  {i}. {c['id']}" + (f"  ({c['about']})" if c["about"] else ""))
+        while True:
+            ans = ask("Number(s) or ID(s)" if multi else "Number or ID", default)
+            picked = []
+            for part in ans.replace("+", ",").split(","):
+                part = part.strip()
+                if part.isdigit() and 1 <= int(part) <= len(opts):
+                    picked.append(opts[int(part) - 1]["id"])
+                elif part in regs[reg]:
+                    picked.append(part)
+                elif part and q["id"] in ("animal", "device") and not multi:
+                    if yes(f"{part} is new. Add it to registry/{reg}.csv?"):
+                        kind = q["id"]
+                        cols = ["species"] if kind == "animal" else ["chip", "probe"]
+                        vals = {c: ask(f"  {kind} {part}: {c}") for c in cols}
+                        vals["notes"] = ask(f"  {kind} {part}: notes", "", allow_empty=True)
+                        try:
+                            add_registry_row(repo, kind, part, vals)
+                        except GchipError as e:
+                            out(f"  {e}")
+                            break
+                        regs.update(load_registries(repo))
+                        picked.append(part)
+                    else:
+                        break
+                elif part:
+                    out(f"  {part!r} is not on the list. New experiment or system codes come from "
+                        "Howard or Xiaorong (gchip.py add).")
+                    picked = []
+                    break
+            if picked and (multi or len(picked) == 1):
+                return picked if multi else picked[0]
+
+    out("G-chip upload: a few questions, then the new names to check, then the upload.\n")
+    if git:
+        r = subprocess.run(["git", "pull", "--ff-only"], cwd=repo, capture_output=True, text=True)
+        if r.returncode:
+            out(f"git pull failed: {(r.stderr or r.stdout).strip()}\nThe catalog may be out of date; "
+                "fix this (or ask Howard) before uploading.")
+            return []
+    if not paths:
+        paths = [ask("Folder or files with the recordings")]
+    found = [f for f in find_recordings(paths, repo) if not f["uploaded_as"]]
+    if not found:
+        out("Nothing new to upload here.")
+        return []
+    days = sorted({f["start"].date() if f["start"] else dt.date.min for f in found})
+    if len(days) > 1:
+        out("Recordings by day (upload one session at a time):")
+        for i, d in enumerate(days, 1):
+            n = sum(1 for f in found if (f["start"].date() if f["start"] else dt.date.min) == d)
+            out(f"  {i}. {d if d != dt.date.min else 'no start time'}  ({n})")
+        while True:
+            try:
+                day = days[_pick_numbers(ask("Which day? number"), len(days))[0] - 1]
+                break
+            except ValueError:
+                out("  type one of the numbers")
+        found = [f for f in found if (f["start"].date() if f["start"] else dt.date.min) == day]
+    for i, f in enumerate(found, 1):
+        when = f"{f['start']:%H:%M:%S}" if f["start"] else "no start time"
+        out(f"  {i}. {when}  {f['name']}  {size_text(f['bytes'])}  system {f['system'] or '?'}")
+    if not yes(f"Upload all {len(found)} of these as one session?", True):
+        while True:
+            try:
+                found = [found[i - 1] for i in _pick_numbers(ask("Which numbers (e.g. 1,3-4)"),
+                                                             len(found))]
+                break
+            except ValueError:
+                out("  type numbers from the list")
+    if any(f["start"] is None for f in found):
+        out("A file has no start time in its name or notes. Ask who recorded it; upload it later "
+            "with gchip.py name/ingest --start.")
+        return []
+    files = [Path(f["file"]) for f in found]
+    iv = interview(files, regs, config_value("by", None))
+    q = {x["id"]: x for x in iv["questions"]}
+    last = _read_json(repo / "last_answers.local.json")
+
+    people = ask(QUESTIONS[0]["ask"] + " (comma-separated)", ",".join(last.get("people", [])) or
+                 q["people"].get("suggested")).replace(" ", "").split(",")
+    animal = choose(q["animal"])
+    device = choose(q["device"], last.get("device"))
+    system = choose(q["system"], q["system"].get("suggested"))
+    out(q["stimulation"]["ask"])
+    if q["stimulation"].get("suggested"):
+        out(f"  (the files say: {q['stimulation']['because']})")
+    stim_kind = ask("1 no stimulation · 2 same pattern every run · 3 differs by run", "1")
+    per_file, stim_pattern, stim_desc, nostim = {}, None, None, False
+
+    def pattern_answer(default):
+        p = ask("  Pattern CSV that was sent", default)
+        pid = pattern_id(Path(p).expanduser()) if Path(p).expanduser().is_file() else None
+        if pid is None:
+            raise GchipError(f"{p} not found")
+        desc = regs["stim_patterns"].get(pid, {}).get("description") or \
+            ask(f"  Pattern {pid} is new. One line on what it does")
+        return str(Path(p).expanduser().resolve()), desc
+
+    suggested_pattern = next((f["stim_pattern"] for f in found if f["stim_pattern"]), None)
+    if stim_kind == "2":
+        stim_pattern, stim_desc = pattern_answer(suggested_pattern)
+    elif stim_kind == "3":
+        nostim = True
+        for f in found:
+            if yes(f"  {f['name']}: stimulation in this run?", bool(f["stim_pattern"])):
+                pth, desc = pattern_answer(f["stim_pattern"] or suggested_pattern)
+                per_file[f["name"]] = {"stim_pattern": pth, "stim_desc": desc}
+    else:
+        nostim = True
+    experiments = choose(q["experiments"], "none", multi=True)
+    if len(found) > 1 and yes("Was anything else different in some runs (saline added, ...)?"):
+        for f in found:
+            if yes(f"  {f['name']}: different from the rest?"):
+                per_file.setdefault(f["name"], {})["experiments"] = choose(
+                    q["experiments"], "+".join(experiments), multi=True)
+    reference = ask(q["reference"]["ask"], last.get("reference"))
+    software = ask(q["software"]["ask"], last.get("software"))
+    notes = ask(q["notes"]["ask"] + " (Enter to skip)", "", allow_empty=True)
+
+    session = build_session(files, regs, people, animal, device, system, experiments, reference,
+                            software, stim_pattern=stim_pattern, stim_desc=stim_desc,
+                            nostim=nostim and not stim_pattern, notes=notes)
+    spath = default_session_path(files, session)
+    if spath.exists() and json.loads(spath.read_text(encoding="utf-8")) != session:
+        if not yes(f"{spath.name} already has other answers. Replace it?"):
+            out("Stopped; nothing uploaded.")
+            return []
+    write_session(session, spath, replace=True)
+    dest_spec = dest_spec or config_value("dest", None) or ask("Where does it go (mounted server "
+                                                               "folder or rclone remote:path)")
+    opts = {"nostim": nostim and not stim_pattern, "stim_pattern": stim_pattern,
+            "stim_desc": stim_desc}
+    plans = ingest(files, spath, dest_spec, people[0], repo=repo, dry_run=True,
+                   per_file=per_file, **opts)
+    out("\n" + format_plan(plans, session, dest_spec, plans[0]["confirm"]) + "\n")
+    if not yes(f"Upload these {len(plans)} recording(s) with these names?"):
+        out(f"Stopped; nothing uploaded. Your answers are saved in {spath}.")
+        return []
+    rows = ingest(files, spath, dest_spec, people[0], repo=repo, confirm=plans[0]["confirm"],
+                  per_file=per_file, **opts)
+    for r in rows:
+        out(f"uploaded {r['original_name']} -> {r['path']}  sha256 {r['sha256'][:12]}…")
+    problems = check(repo, dest_spec)
+    out(f"check: {len(problems)} problem(s)" + "".join(f"\n  {p}" for p in problems))
+    (repo / "last_answers.local.json").write_text(json.dumps(
+        {"people": people, "device": device, "reference": reference, "software": software},
+        indent=2), encoding="utf-8")
+    msg = f"data: {session_folder(session)} r{rows[0]['run']:02d}-r{rows[-1]['run']:02d} ({people[0]})"
+    if git and yes("Commit and push the catalog to GitHub now?", True):
+        for cmd in (["git", "add", "catalog", "registry", "stim_patterns"],
+                    ["git", "commit", "-m", msg], ["git", "push"]):
+            r = subprocess.run(cmd, cwd=repo, capture_output=True, text=True)
+            if r.returncode:
+                out(f"{' '.join(cmd)} failed: {(r.stderr or r.stdout).strip()}\n"
+                    "Ask an agent or Howard to commit catalog/ registry/ stim_patterns/.")
+                break
+        else:
+            out("Catalog pushed.")
+    return rows
+
+
+SKILL_NOTE = "Installed by `gchip.py install-skill`."
+
+
+def install_skill(target_root: Path = None, repo: Path = REPO) -> Path:
+    """Copy the upload skill into ~/.claude/skills so every Claude session on this computer has it."""
+    src = repo / ".claude" / "skills" / "gchip-upload" / "SKILL.md"
+    head, sep, body = src.read_text(encoding="utf-8").partition("\n---\n")
+    if not sep:
+        raise GchipError(f"{src} has no front matter")
+    note = (f"\n{SKILL_NOTE} The repository is at `{repo}`: run `cd \"{repo}\"` first. "
+            "Run `python3 tools/gchip.py install-skill` there again after `git pull` to update this "
+            "copy; delete this folder to remove it.\n")
+    dest = (target_root or Path.home() / ".claude" / "skills") / "gchip-upload" / "SKILL.md"
+    if dest.exists() and SKILL_NOTE not in dest.read_text(encoding="utf-8"):
+        raise GchipError(f"{dest} exists and was not installed by this tool; nothing changed")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(head + sep + note + body, encoding="utf-8")
+    return dest
 
 
 # --------------------------------------------------------------------------- check
@@ -660,55 +1285,121 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    def add_stim(p):
+        p.add_argument("--stim-pattern", help="pattern CSV that was sent (every run, unless --for)")
+        p.add_argument("--stim-desc", help="one-line description when the pattern is new")
+        p.add_argument("--nostim", action="store_true", help="no stimulation (every run, unless --for)")
+
     def add_common(p):
         p.add_argument("files", nargs="+", help="recording files as written by Trodes or Lab Tools")
-        p.add_argument("--session", required=True, help="the session.json for these recordings")
+        p.add_argument("--session", required=True, help="the session file for these recordings")
         p.add_argument("--dest", help="mounted folder or rclone remote:path (default: config.local.json)")
-        p.add_argument("--stim-pattern", help="pattern CSV sent for this run (overrides session.json)")
-        p.add_argument("--stim-desc", help="one-line description when the pattern is new")
-        p.add_argument("--nostim", action="store_true", help="this run had no stimulation")
-        p.add_argument("--exp", help="experiment codes for this run, joined with + (overrides session.json)")
-        p.add_argument("--start", help="start time YYYYMMDD-HHMMSS, only when the file does not have it")
-        p.add_argument("--run", type=int, help="run number, only when a person says so")
+        add_stim(p)
+        p.add_argument("--exp", help="experiment codes for every run, joined with + (overrides the session)")
+        p.add_argument("--for", dest="per_file", nargs=2, action="append", metavar=("FILE", "SETTING"),
+                       help="one run differs: nostim | stim=P.csv | desc=TEXT | exp=a+b | "
+                            "start=YYYYMMDD-HHMMSS | run=N (repeatable)")
+        p.add_argument("--start", help="start time YYYYMMDD-HHMMSS, one file, only when the file lacks it")
+        p.add_argument("--run", type=int, help="run number, one file, only when a person says so")
 
-    add_common(sub.add_parser("name", help="show the names ingest would use; changes nothing"))
-    p_in = sub.add_parser("ingest", help="copy, verify, name and catalog recordings")
+    p_up = sub.add_parser("upload", help="for people: ask the questions, show the names, upload")
+    p_up.add_argument("paths", nargs="*", help="folder or files with the recordings")
+    p_up.add_argument("--dest", help="mounted folder or rclone remote:path (default: config.local.json)")
+    p_fi = sub.add_parser("find", help="recordings in a folder, by day, with what the files say")
+    p_fi.add_argument("paths", nargs="+")
+    p_fi.add_argument("--json", action="store_true")
+    p_as = sub.add_parser("ask", help="the questions to ask the person about these recordings")
+    p_as.add_argument("files", nargs="+")
+    p_as.add_argument("--json", action="store_true")
+    p_se = sub.add_parser("session", help="write the person's answers to a session file")
+    p_se.add_argument("files", nargs="+")
+    p_se.add_argument("--people", required=True, help="initials, comma-separated; first is responsible")
+    for f in ("animal", "device", "system", "experiments", "reference", "software"):
+        p_se.add_argument(f"--{f}", required=True)
+    p_se.add_argument("--firmware", default="")
+    p_se.add_argument("--notes", default="")
+    add_stim(p_se)
+    p_se.add_argument("--out", help="where to write it (default: <recordings folder>/<session>.session.json)")
+    p_se.add_argument("--replace", action="store_true", help="only when the person says the new answers are right")
+    add_common(sub.add_parser("name", help="show the names and the confirm code; changes nothing"))
+    p_in = sub.add_parser("ingest", help="copy, verify, name and catalog; needs the confirm code")
     add_common(p_in)
-    p_in.add_argument("--by", help="initials of the person responsible for the upload")
+    p_in.add_argument("--confirm", help="the code `name` printed, after the person said yes")
+    p_in.add_argument("--by", help="initials of the person responsible (default: first in people)")
     p_ck = sub.add_parser("check", help="check registries and catalog (and the destination tree)")
     p_ck.add_argument("--dest", help="also check this destination tree")
+    p_ad = sub.add_parser("add", help="add an animal, device, experiment, system or step a person named")
+    p_ad.add_argument("kind", choices=sorted(ADDABLE))
+    p_ad.add_argument("id")
+    p_ad.add_argument("--set", action="append", default=[], metavar="COLUMN=VALUE")
+    sub.add_parser("install-skill", help="give every Claude session on this computer the upload interview")
     p_pa = sub.add_parser("parse", help="split a name into fields")
     p_pa.add_argument("name")
-    sub.add_parser("template", help="print a session.json to fill in")
+    sub.add_parser("template", help="print a blank session file")
     a = ap.parse_args(argv)
+
+    def dumps(x):
+        return json.dumps(x, indent=2, default=str)
 
     try:
         if a.cmd == "template":
-            print(json.dumps(session_template(), indent=2))
+            print(dumps(session_template()))
         elif a.cmd == "parse":
-            print(json.dumps(parse_name(a.name), indent=2))
+            print(dumps(parse_name(a.name)))
         elif a.cmd == "check":
             errors = check(REPO, config_value("dest", a.dest) if a.dest else None)
             for e in errors:
                 print("ERROR", e)
             print(f"{len(errors)} problem(s)")
             return 1 if errors else 0
+        elif a.cmd == "install-skill":
+            print(f"installed {install_skill()}; Claude now runs the upload interview when asked to upload")
+        elif a.cmd == "upload":
+            upload_wizard(a.paths, REPO, a.dest)
+        elif a.cmd == "find":
+            found = find_recordings(a.paths)
+            print(dumps(found) if a.json else format_found(found))
+        elif a.cmd == "ask":
+            iv = interview(a.files, load_registries(), config_value("by", None))
+            print(dumps(iv) if a.json else format_interview(iv))
+        elif a.cmd == "session":
+            regs = load_registries()
+            s = build_session(a.files, regs, a.people.split(","), a.animal, a.device, a.system,
+                              a.experiments.split("+"), a.reference, a.software,
+                              stim_pattern=a.stim_pattern, stim_desc=a.stim_desc, nostim=a.nostim,
+                              firmware=a.firmware, notes=a.notes)
+            path = write_session(s, Path(a.out) if a.out else default_session_path(a.files, s), a.replace)
+            print(f"session file: {path}")
+        elif a.cmd == "add":
+            vals = {}
+            for kv in a.set:
+                k, eq, v = kv.partition("=")
+                if not eq:
+                    raise GchipError(f"--set {kv}: use COLUMN=VALUE")
+                vals[k.strip()] = v
+            row = add_registry_row(REPO, a.kind, a.id, vals)
+            print(f"added to registry/{ADDABLE[a.kind]}.csv: {row}")
         else:
             opts = {"stim_pattern": a.stim_pattern, "stim_desc": a.stim_desc, "nostim": a.nostim,
                     "experiments": a.exp.split("+") if a.exp else None, "start": a.start, "run": a.run}
             dest = config_value("dest", a.dest)
-            dry = a.cmd == "name"
-            out = ingest(a.files, a.session, dest, config_value("by", getattr(a, "by", None)),
-                         dry_run=dry, **opts)
-            for r in out:
-                if dry:
-                    note = " (run number assumed: no --dest)" if r["run_assumed"] else ""
-                    print(f"{r['src'].name} -> {r['rel_dir']}/{r['name']}{note}")
-                else:
+            per_file = parse_for(a.per_file)
+            if a.cmd == "name":
+                plans = ingest(a.files, a.session, dest, dry_run=True, per_file=per_file, **opts)
+                print(format_plan(plans, load_session(Path(a.session)), dest,
+                                  plans[0]["confirm"] if plans else ""))
+            else:
+                rows = ingest(a.files, a.session, dest, config_value("by", a.by), confirm=a.confirm,
+                              per_file=per_file, **opts)
+                for r in rows:
                     print(f"uploaded {r['original_name']} -> {r['path']}  sha256 {r['sha256']}")
+                print("Next: gchip.py check --dest ..., then commit and push catalog/ registry/ stim_patterns/")
     except GchipError as e:
         print(f"STOP: {e}", file=sys.stderr)
         return 2
+    except (KeyboardInterrupt, EOFError):
+        print("\nStopped; nothing more was uploaded.", file=sys.stderr)
+        return 130
     return 0
 
 

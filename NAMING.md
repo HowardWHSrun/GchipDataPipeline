@@ -53,7 +53,7 @@ gchip_data/                                 on the lab server, never in this rep
 
 ## session.json: what the name cannot hold
 
-Filled in before recording (print a blank one with `python3 tools/gchip.py template`). The tool refuses to upload while a required field is missing.
+Written by the upload interview from the person's answers (`gchip.py upload`, or `gchip.py session` for agents), as `<recordings folder>/<session folder>.session.json`, and copied to the server as `session.json`. The tool refuses to upload while a required field is missing.
 
 | Field | Required | Meaning |
 |---|---|---|
@@ -69,11 +69,11 @@ Filled in before recording (print a blank one with `python3 tools/gchip.py templ
 | `gain` | no | `{left, right}` codes when known |
 | `notes` | no | anything else: signal generator settings, anaesthesia, events during the session |
 
-Per-run differences (one run with stimulation, the next without; a run in saline) are given at upload with `--stim-pattern`, `--nostim` or `--exp`, and end up in that run's name.
+Per-run differences (one run with stimulation, the next without; a run in saline) are answered in the interview (`--for FILE nostim`, `--for FILE stim=P.csv`, `--for FILE exp=saline`) and end up in that run's name.
 
 ## Adding a new animal, device, experiment or system
 
-A person decides; an agent may write the row only after a person gives the ID and the meaning. Add one row to the registry CSV in the same commit as the first upload that uses it. IDs are short lower-case codes and are never reused or renamed.
+A person decides; an agent may add the row only after a person gives the ID and the details, with `python3 tools/gchip.py add animal r101 --set species=rat` (or `device ... --set chip=... --set probe=...`). It goes in the same commit as the first upload that uses it. IDs are short lower-case codes and are never reused or renamed.
 
 ## Old recordings
 
