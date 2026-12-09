@@ -1,0 +1,28 @@
+{
+  "schema": "gchip-session-1",
+  "date": "YYYY-MM-DD",
+  "people": [
+    "initials of everyone running the session"
+  ],
+  "animal": "animal ID from registry/animals.csv, or none",
+  "device": "chip/probe ID from registry/devices.csv",
+  "system": "trodes | labtools-sg | labtools-fpga | labtools-sim",
+  "experiments": [
+    "codes from registry/experiments.csv, or none"
+  ],
+  "reference": "how reference and ground were wired",
+  "gain": {
+    "left": null,
+    "right": null
+  },
+  "firmware": "FPGA design ID, MCU firmware or Trodes hardware version",
+  "software": "Lab Tools commit or Trodes version",
+  "stimulation": null,
+  "stimulation_example": {
+    "pattern_file": "path to the pattern CSV that was sent",
+    "description": "what the pattern does, e.g. left 52, code 15, 2 phases",
+    "clock_khz": 32,
+    "reset_ms": 3
+  },
+  "notes": ""
+}

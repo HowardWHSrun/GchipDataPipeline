@@ -1,0 +1,20 @@
+# Never commit recordings or results: they live on the lab server.
+*.rec
+*.dat
+*.pkt
+*.bin
+*.spikes
+*.nwb
+*.h5
+*.hdf5
+*.npy
+*.npz
+*.mat
+*.zip
+raw/
+derived/
+data/
+# Local settings: server address, initials
+config.local.json
+__pycache__/
+.DS_Store

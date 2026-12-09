@@ -1,0 +1,7 @@
+code,meaning
+none,nothing besides the recording (and stimulation if the name says stim)
+saline,electrodes in saline; no tissue
+sine-input,a signal generator drives the input (record its settings in session.json notes)
+no-tissue,nothing connected to the electrodes
+resistor-load,stimulation into bench resistors; output measured (for example with a scope)
+simulated,data made by a simulator or the test pattern; not from a chip

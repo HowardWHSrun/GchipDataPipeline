@@ -1,0 +1,206 @@
+"""Tests for tools/gchip.py. Run: python3 -m unittest discover -s tests -v"""
+import csv
+import datetime as dt
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+import gchip  # noqa: E402
+
+
+class Sandbox:
+    """A copy of the repo's registries plus a fake destination and fake recordings."""
+
+    def __init__(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.repo = self.tmp / "repo"
+        shutil.copytree(ROOT / "registry", self.repo / "registry")
+        (self.repo / "catalog").mkdir()
+        shutil.copy(ROOT / "catalog" / "catalog.csv", self.repo / "catalog" / "catalog.csv")
+        with (self.repo / "registry" / "animals.csv").open("a") as f:
+            f.write("r101,rat,test animal\n")
+        with (self.repo / "registry" / "devices.csv").open("a") as f:
+            f.write("gc5-1,G-chip batch 5 #1,test probe,test device\n")
+        self.dest = self.tmp / "server"
+        self.src = self.tmp / "recorded"
+        self.src.mkdir()
+
+    def recording(self, name, started=None, content=b"\x00\x01" * 100):
+        p = self.src / name
+        p.write_bytes(content)
+        if started:
+            info = self.src / (p.stem + ".info.json")
+            info.write_text(json.dumps({"started": started, "system": "FPGA board (USB 3)"}))
+        return p
+
+    def session(self, **over):
+        s = {"schema": "gchip-session-1", "date": "2026-12-10", "people": ["HW", "XR"],
+             "animal": "r101", "device": "gc5-1", "system": "labtools-fpga",
+             "experiments": ["none"], "reference": "reference tied to ground at the headstage",
+             "software": "Lab Tools a4359c5", "stimulation": None, "notes": ""}
+        s.update(over)
+        p = self.src / "session.json"
+        p.write_text(json.dumps(s))
+        return p
+
+    def ingest(self, files, session, **opts):
+        return gchip.ingest(files, session, str(self.dest), "HW", repo=self.repo, **opts)
+
+    def close(self):
+        shutil.rmtree(self.tmp)
+
+
+class NameTests(unittest.TestCase):
+    def setUp(self):
+        self.regs = gchip.load_registries(ROOT)
+        self.regs["animals"]["r101"] = {}
+        self.regs["devices"]["gc5-1"] = {}
+
+    def test_build_and_parse_round_trip(self):
+        name = gchip.build_name(dt.datetime(2026, 12, 10, 14, 5, 9), "r101", "gc5-1", "nostim",
+                                ["saline", "resistor-load"], "labtools-fpga", 3, ".dat")
+        self.assertEqual(name, "20261210-140509_r101_gc5-1_nostim_resistor-load+saline_labtools-fpga_r03.dat")
+        f = gchip.parse_name(name)
+        self.assertEqual(f["experiments"], ["resistor-load", "saline"])
+        self.assertEqual(f["run"], 3)
+        self.assertEqual(f["stem"], name[:-4])
+        self.assertEqual(gchip.validate_name(name, self.regs), [])
+
+    def test_sidecar_names_parse(self):
+        f = gchip.parse_name("20261210-140509_r101_gc5-1_nostim_none_trodes_r01.info.json")
+        self.assertEqual(f["ext"], ".info.json")
+
+    def test_bad_names_are_refused(self):
+        bad = [
+            "20261210-140509_R101_gc5-1_nostim_none_trodes_r01.dat",        # upper case
+            "20261210_140509_r101_gc5-1_nostim_none_trodes_r01.dat",        # date-time joined with _
+            "20261210-140509_r101_gc5-1_nostim_none_r01.dat",               # field missing
+            "20261210-140509_r101_gc5-1_stim_none_trodes_r01.dat",          # stim without pattern id
+            "20261210-140509_r101_gc5-1_nostim_saline+none_trodes_r01.dat",  # none combined
+            "20261210-140509_r101_gc5-1_nostim_saline+no-tissue_trodes_r01.dat",  # not sorted
+            "20261210-140509_r999_gc5-1_nostim_none_trodes_r01.dat",        # animal not registered
+            "20261210-140509_r101_gc5-1_nostim_none_trodes_r1.dat",         # run not two digits
+            "20261310-140509_r101_gc5-1_nostim_none_trodes_r01.dat",        # month 13
+            "20261210-140509_r101_gc5-1_nostim_none_trodes_r01.wav",        # unknown extension
+            "20261210-140509_r101_gc5-1_nostim_none_trodes_r01 copy.dat",   # space
+        ]
+        for name in bad:
+            with self.subTest(name=name):
+                self.assertNotEqual(gchip.validate_name(name, self.regs), [])
+
+    def test_pattern_id_is_content_hash(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b = Path(d) / "a.csv", Path(d) / "b.csv"
+            a.write_text("bit_index,DL,DR\n1,0,0\n")
+            b.write_text("bit_index,DL,DR\n1,0,0\n")
+            self.assertEqual(gchip.pattern_id(a), gchip.pattern_id(b))
+            b.write_text("bit_index,DL,DR\n1,0,1\n")
+            self.assertNotEqual(gchip.pattern_id(a), gchip.pattern_id(b))
+            self.assertRegex(gchip.pattern_id(a), r"^p[0-9a-f]{6}$")
+
+
+class IngestTests(unittest.TestCase):
+    def setUp(self):
+        self.sb = Sandbox()
+
+    def tearDown(self):
+        self.sb.close()
+
+    def catalog(self):
+        with (self.sb.repo / "catalog" / "catalog.csv").open() as f:
+            return list(csv.DictReader(f))
+
+    def test_ingest_names_copies_and_catalogs(self):
+        rec = self.sb.recording("hsdata_20261210_140509.dat", started="2026-12-10 14:05:09")
+        rows = self.sb.ingest([rec], self.sb.session())
+        name = "20261210-140509_r101_gc5-1_nostim_none_labtools-fpga_r01.dat"
+        self.assertEqual(rows[0]["name"], name)
+        folder = self.sb.dest / "raw" / "2026" / "20261210_r101_gc5-1"
+        self.assertEqual((folder / name).read_bytes(), rec.read_bytes())
+        self.assertTrue((folder / (name[:-4] + ".meta.json")).is_file())
+        self.assertTrue((folder / (name[:-4] + ".info.json")).is_file())
+        self.assertTrue((folder / "session.json").is_file())
+        meta = json.loads((folder / (name[:-4] + ".meta.json")).read_text())
+        self.assertEqual(meta["original_name"], "hsdata_20261210_140509.dat")
+        self.assertEqual(meta["start_source"], "info.json")
+        self.assertEqual(len(self.catalog()), 1)
+        self.assertTrue(rec.is_file(), "the original must never be removed")
+        self.assertEqual(gchip.check(self.sb.repo, str(self.sb.dest)), [])
+
+    def test_same_recording_twice_is_refused(self):
+        rec = self.sb.recording("hsdata_20261210_140509.dat", started="2026-12-10 14:05:09")
+        s = self.sb.session()
+        self.sb.ingest([rec], s)
+        with self.assertRaises(gchip.GchipError):
+            self.sb.ingest([rec], s)
+        copy = self.sb.recording("renamed_by_someone.dat", content=rec.read_bytes())
+        with self.assertRaises(gchip.GchipError):
+            self.sb.ingest([copy], s, start="20261210-150000")
+        self.assertEqual(len(self.catalog()), 1)
+
+    def test_runs_count_up_and_order_is_kept(self):
+        s = self.sb.session()
+        a = self.sb.recording("20261210_100000_test.rec", content=b"a" * 10)
+        b = self.sb.recording("20261210_110000_test.rec", content=b"b" * 10)
+        early = self.sb.recording("20261210_090000_test.rec", content=b"c" * 10)
+        s2 = self.sb.session(system="trodes")
+        rows = self.sb.ingest([b, a], s2)
+        self.assertEqual([r["run"] for r in rows], [1, 2])
+        self.assertTrue(rows[0]["name"].startswith("20261210-100000"))
+        with self.assertRaises(gchip.GchipError):
+            self.sb.ingest([early], s2)
+        self.assertEqual(gchip.check(self.sb.repo, str(self.sb.dest)), [])
+        del s
+
+    def test_stimulation_pattern_is_registered(self):
+        pattern = self.sb.src / "code15_left52.csv"
+        pattern.write_text("bit_index,DL,DR\n1,0,0\n2,1,0\n")
+        s = self.sb.session(stimulation={"pattern_file": "code15_left52.csv",
+                                         "description": "left 52, code 15, 2 phases",
+                                         "clock_khz": 32})
+        rec = self.sb.recording("fpga_stim_20261210_141929.pkt")
+        rows = self.sb.ingest([rec], s)
+        pid = gchip.pattern_id(pattern)
+        self.assertIn(f"_stim-{pid}_", rows[0]["name"])
+        self.assertTrue((self.sb.repo / "stim_patterns" / f"{pid}.csv").is_file())
+        regs = gchip.load_registries(self.sb.repo)
+        self.assertIn(pid, regs["stim_patterns"])
+        rec2 = self.sb.recording("fpga_rest_20261210_143000.pkt", content=b"z" * 50)
+        rows2 = self.sb.ingest([rec2], s, nostim=True)
+        self.assertIn("_nostim_", rows2[0]["name"])
+        self.assertEqual(gchip.check(self.sb.repo, str(self.sb.dest)), [])
+
+    def test_missing_facts_stop_the_upload(self):
+        rec = self.sb.recording("mystery.dat")
+        with self.assertRaises(gchip.GchipError):          # no start time anywhere
+            self.sb.ingest([rec], self.sb.session())
+        rec2 = self.sb.recording("hsdata_20261210_140509.dat")
+        for over in ({"animal": "rat7"}, {"reference": ""}, {"experiments": []},
+                     {"date": "10 Dec"}, {"people": []}):
+            with self.subTest(over=over), self.assertRaises(gchip.GchipError):
+                self.sb.ingest([rec2], self.sb.session(**over))
+        self.assertFalse(self.sb.dest.exists(), "nothing may be written when a fact is missing")
+
+    def test_check_finds_stray_files(self):
+        rec = self.sb.recording("hsdata_20261210_140509.dat", started="2026-12-10 14:05:09")
+        self.sb.ingest([rec], self.sb.session())
+        folder = self.sb.dest / "raw" / "2026" / "20261210_r101_gc5-1"
+        (folder / "my recording final.dat").write_bytes(b"x")
+        errors = gchip.check(self.sb.repo, str(self.sb.dest))
+        self.assertTrue(any("my recording final.dat" in e for e in errors))
+
+    def test_name_command_changes_nothing(self):
+        rec = self.sb.recording("hsdata_20261210_140509.dat", started="2026-12-10 14:05:09")
+        plans = gchip.ingest([rec], self.sb.session(), None, None, repo=self.sb.repo, dry_run=True)
+        self.assertEqual(plans[0]["name"], "20261210-140509_r101_gc5-1_nostim_none_labtools-fpga_r01.dat")
+        self.assertFalse(self.sb.dest.exists())
+        self.assertEqual(self.catalog(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

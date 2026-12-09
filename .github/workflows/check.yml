@@ -1,0 +1,19 @@
+name: check
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Registries and catalog follow NAMING.md
+        run: python tools/gchip.py check
+      - name: Tests
+        run: python -m unittest discover -s tests -v
+      - name: No recordings committed
+        run: |
+          if git ls-files | grep -Ei '\.(rec|dat|pkt|bin|spikes|nwb|h5|hdf5|npy|npz|mat)$'; then
+            echo "Recording or data files are committed; remove them." && exit 1
+          fi

@@ -1,0 +1,5 @@
+system_id,meaning
+trodes,SpikeGadgets Trodes software with the SpikeGadgets MCU
+labtools-sg,Lab Tools recording through the SpikeGadgets MCU
+labtools-fpga,Lab Tools recording through the XEM8305 FPGA board (USB 3)
+labtools-sim,Lab Tools simulator; no hardware

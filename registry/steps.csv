@@ -1,0 +1,11 @@
+step_id,meaning
+qc,lost frames; mains pickup; flat or shorted channels; noise per shank
+filter,channel map; per-shank reference; band-pass filter
+detect,spike detection
+sort,spike sorting per shank
+curate,unit checks and labels
+stim-events,stimulation times from the event log and packet flags
+stim-blank,samples blanked during amplifier reset
+stim-artifact,stimulation artifact removal
+stim-response,responses around each pulse
+figures,figures and reports for sharing

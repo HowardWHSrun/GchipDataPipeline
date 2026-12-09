@@ -1,0 +1,80 @@
+# Naming scheme
+
+Every G-chip recording on the server has one name, made by `tools/gchip.py`. The name says when, which animal, which chip/probe, which stimulation, what else was going on, which recording system and which run. A program can split it back into those fields, and `gchip.py check` refuses anything that does not follow this page.
+
+## Recording name
+
+```text
+<start>_<animal>_<device>_<stim>_<experiments>_<system>_r<run><ext>
+
+20261210-140509_r101_gc5-1_stim-p3fa21c_none_labtools-fpga_r03.dat
+```
+
+| # | Field | Rule | Examples |
+|---|---|---|---|
+| 1 | `start` | Local lab time (America/Chicago) when recording started, `YYYYMMDD-HHMMSS`. Taken from the file itself: Lab Tools `.info.json`, then the time stamp in the original name. Never the upload time or the file's modified time. | `20261210-140509` |
+| 2 | `animal` | An ID from [`registry/animals.csv`](registry/animals.csv). `none` for bench or simulated data. `unk` only for old recordings where the animal was never written down. | `r101`, `none` |
+| 3 | `device` | The chip/probe assembly, an ID from [`registry/devices.csv`](registry/devices.csv). `unk` only for old recordings. | `gc5-1` |
+| 4 | `stim` | `nostim`, or `stim-` plus the pattern ID. The pattern ID is `p` + the first 6 hex characters of the SHA-256 of the pattern CSV that was sent, so the same pattern always gets the same ID. The tool computes it and registers the pattern in [`registry/stim_patterns.csv`](registry/stim_patterns.csv). | `nostim`, `stim-p3fa21c` |
+| 5 | `experiments` | What else was going on, codes from [`registry/experiments.csv`](registry/experiments.csv), sorted, joined with `+`. `none` when nothing else was done. | `none`, `saline`, `resistor-load+saline` |
+| 6 | `system` | What recorded it, an ID from [`registry/systems.csv`](registry/systems.csv). | `trodes`, `labtools-fpga` |
+| 7 | `run` | `r01`, `r02`, … in start-time order within the session folder. | `r03` |
+| | `ext` | The original file type, lower case: `.rec` `.dat` `.pkt` `.bin` `.spikes`. | `.dat` |
+
+Characters: lower-case letters, digits, `-` inside a field, `_` only between fields, `+` only between experiment codes. No spaces, no capitals, no dates written any other way.
+
+## Files that travel with a recording
+
+They share the recording's name up to the extension:
+
+| File | Written by | Holds |
+|---|---|---|
+| `<stem>.meta.json` | `gchip.py` | every field, original file name, size, SHA-256, who uploaded, when, tool version |
+| `<stem>.info.json` | Lab Tools | system, gain, mains pickup as Lab Tools saw them |
+| `<stem>.events.json` | Lab Tools FPGA stimulation | stimulation commands and times |
+| `<stem>.stdout.txt` | Lab Tools FPGA stream | the stream's own log |
+
+The stimulation pattern itself is kept once, in this repository, as `stim_patterns/<pattern id>.csv`.
+
+## Folders
+
+```text
+gchip_data/                                 on the lab server, never in this repository
+  raw/<YYYY>/<YYYYMMDD>_<animal>_<device>/  one folder per session: one animal (or bench set-up) and device on one day
+    session.json
+    <recording files and their sidecars>
+  derived/<YYYY>/<session>/<stem>/<step>_<commit>/
+    params.json                             settings used for this step
+    <outputs>
+```
+
+- `raw/` is read-only after upload: nothing in it is renamed, edited or deleted.
+- `derived/` holds everything computed from raw data. `<step>` comes from [`registry/steps.csv`](registry/steps.csv); `<commit>` is the first 7 characters of the analysis code's git commit, so every result says which code made it. A derived folder can always be deleted and rebuilt.
+
+## session.json: what the name cannot hold
+
+Filled in before recording (print a blank one with `python3 tools/gchip.py template`). The tool refuses to upload while a required field is missing.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `schema` | yes | `gchip-session-1` |
+| `date` | yes | `YYYY-MM-DD` |
+| `people` | yes | initials of everyone running the session |
+| `animal`, `device`, `system` | yes | registry IDs, as in the name |
+| `experiments` | yes | list of experiment codes; `["none"]` when nothing else |
+| `reference` | yes | how reference and ground were wired (this changes the signal) |
+| `software` | yes | Lab Tools commit or Trodes version |
+| `stimulation` | yes | `null` for none, or `{pattern_file, description, clock_khz, reset_ms, …}` |
+| `firmware` | no | FPGA design ID, MCU firmware |
+| `gain` | no | `{left, right}` codes when known |
+| `notes` | no | anything else: signal generator settings, anaesthesia, events during the session |
+
+Per-run differences (one run with stimulation, the next without; a run in saline) are given at upload with `--stim-pattern`, `--nostim` or `--exp`, and end up in that run's name.
+
+## Adding a new animal, device, experiment or system
+
+A person decides; an agent may write the row only after a person gives the ID and the meaning. Add one row to the registry CSV in the same commit as the first upload that uses it. IDs are short lower-case codes and are never reused or renamed.
+
+## Old recordings
+
+Recordings made before this scheme keep their original names inside `meta.json` (`original_name`). When they are uploaded, missing facts are `unk`, written only when a person confirms the fact was never recorded.
