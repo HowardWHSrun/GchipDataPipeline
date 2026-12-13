@@ -15,8 +15,8 @@ Every G-chip recording on the server has one name, made by `tools/gchip.py`. The
 | 1 | `start` | Local lab time (America/Chicago) when recording started, `YYYYMMDD-HHMMSS`. Taken from the file itself: Lab Tools `.info.json`, then the time stamp in the original name. Never the upload time or the file's modified time. | `20261210-140509` |
 | 2 | `animal` | An ID from [`registry/animals.csv`](registry/animals.csv). `none` for bench or simulated data. `unk` only for old recordings where the animal was never written down. | `r101`, `none` |
 | 3 | `device` | The chip/probe assembly, an ID from [`registry/devices.csv`](registry/devices.csv). `unk` only for old recordings. | `gc5-1` |
-| 4 | `stim` | `nostim`, or `stim-` plus the pattern ID. The pattern ID is `p` + the first 6 hex characters of the SHA-256 of the pattern CSV that was sent, so the same pattern always gets the same ID. The tool computes it and registers the pattern in [`registry/stim_patterns.csv`](registry/stim_patterns.csv). | `nostim`, `stim-p3fa21c` |
-| 5 | `experiments` | What else was going on, codes from [`registry/experiments.csv`](registry/experiments.csv), sorted, joined with `+`. `none` when nothing else was done. | `none`, `saline`, `resistor-load+saline` |
+| 4 | `stim` | `nostim`, or `stim-` plus the pattern ID. The pattern ID is `p` + the first 6 hex characters of the SHA-256 of the pattern CSV that was sent, so the same pattern always gets the same ID. The tool computes it and registers the pattern in [`registry/stim_patterns.csv`](registry/stim_patterns.csv). `stim-unk` only for old recordings where stimulation was never written down. | `nostim`, `stim-p3fa21c`, `stim-unk` |
+| 5 | `experiments` | What else was going on, codes from [`registry/experiments.csv`](registry/experiments.csv), sorted, joined with `+`. `none` when nothing else was done; `unk` only for old recordings where it was never written down. | `none`, `saline`, `resistor-load+saline` |
 | 6 | `system` | What recorded it, an ID from [`registry/systems.csv`](registry/systems.csv). | `trodes`, `labtools-fpga` |
 | 7 | `run` | `r01`, `r02`, … in start-time order within the session folder. | `r03` |
 | | `ext` | The original file type, lower case: `.rec` `.dat` `.pkt` `.bin` `.spikes`. | `.dat` |
@@ -40,6 +40,7 @@ The stimulation pattern itself is kept once, in this repository, as `stim_patter
 
 ```text
 gchip_data/                                 on the lab server, never in this repository
+  incoming/<YYYY-MM-DD>_<source>/           old data copied as received (Box, Drive), original names
   raw/<YYYY>/<YYYYMMDD>_<animal>_<device>/  one folder per session: one animal (or bench set-up) and device on one day
     session.json
     <recording files and their sidecars>
@@ -77,4 +78,6 @@ A person decides; an agent may add the row only after a person gives the ID and 
 
 ## Old recordings
 
-Recordings made before this scheme keep their original names inside `meta.json` (`original_name`). When they are uploaded, missing facts are `unk`, written only when a person confirms the fact was never recorded.
+Recordings made before this scheme keep their original names inside `meta.json` (`original_name`). When they are uploaded, missing facts are `unk` (animal, device, experiments) or `stim-unk` (stimulation), written only when a person confirms the fact was never recorded.
+
+Old data from Box or Drive is first copied as received into `incoming/<date>_<source>/` on the server, checked against the source's own checksums. Recordings that belong in `raw/` are then named with `gchip.py ingest --move`, which renames the staged copy into `raw/` (no second copy; the original stays in Box or Drive) and records `staged_at` and its SHA-1 in `meta.json`. Everything else stays in `incoming/` with its original name.

@@ -19,7 +19,7 @@ Drive or "the cloud", run the upload interview. Claude: the `gchip-upload` skill
 ## Naming rules
 
 1. **Never type a recording name by hand.** Names come only from `python3 tools/gchip.py`. If the tool refuses, fix the cause it names; never rename files yourself to get around it.
-2. **Upload only with `gchip.py ingest`** (or `gchip.py upload`). It names the file, copies it, checks the copy byte for byte (SHA-256), writes the `.meta.json`, copies the sidecars and adds the catalog row. Do not use Finder, `cp`, `rsync`, Box, Drive or rclone directly for raw recordings.
+2. **Upload only with `gchip.py ingest`** (or `gchip.py upload`). It names the file, copies it, checks the copy byte for byte (SHA-256), writes the `.meta.json`, copies the sidecars and adds the catalog row. Do not use Finder, `cp`, `rsync`, Box, Drive or rclone directly for raw recordings. The one exception: old data may be copied as received into `incoming/` on the server (rclone, checked against the source's checksums); it reaches `raw/` only through `gchip.py ingest --move`.
 3. **Never pass `--confirm` without the person's yes** to the list `name` printed in this conversation.
 4. **Never guess a fact.** Animal, device, people, reference wiring, stimulation pattern and experiments come from the person. If one is missing or unclear, ask. Write `unk` only when the person confirms the fact was never recorded.
 5. **Never add to a registry on your own.** A new animal or device needs its ID and details from the person (`gchip.py add animal ID --set species=...`). New experiment, system and step codes come from Howard or Xiaorong. New stimulation patterns are registered by the tool; their one-line description comes from the person.

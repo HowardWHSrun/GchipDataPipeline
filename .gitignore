@@ -21,3 +21,6 @@ __pycache__/
 
 # Local answers and settings
 *.local.json
+
+# Files from private sources (e.g. Weinan's GCv2 probe map): never commit
+local/
