@@ -1,0 +1,48 @@
+{
+    "sorter_name": "mountainsort5",
+    "n_jobs": 8,
+    "sortout": "",
+    "sorter_params": {
+        "artifact_detection_method": "rolling_std",
+        "artifact_slope_threshold": 500,
+        "artifact_rolling_window_size": 100,
+        "artifact_rolling_z_threshold": 30,
+        "artifact_time_batch_sec": 600,
+        "artifact_use_global_stats": true,
+        "artifact_global_stats_sample_batches": 3,
+        "scheme": "2",
+        "scheme2_phase1_detect_threshold": 5,
+        "detect_threshold": 5,
+        "detect_sign": 0,
+        "detect_time_radius_msec": 0.5,
+        "snippet_T1": 20,
+        "snippet_T2": 20,
+        "scheme2_phase1_npca_per_channel": 3,
+        "scheme2_phase1_npca_per_subdivision": 10,
+        "npca_per_channel": 3,
+        "npca_per_subdivision": 10,
+        "snippet_mask_radius": 250,
+        "scheme1_detect_channel_radius": 150,
+        "scheme2_phase1_detect_channel_radius": 200,
+        "scheme2_detect_channel_radius": 120,
+        "scheme2_max_num_snippets_per_training_batch": 500,
+        "scheme2_training_duration_sec": 1200,
+        "scheme2_training_recording_sampling_mode": "uniform"
+    },
+    "recordings": [
+        {
+            "path": "<data root>\\B4-NR3\\B4-NR3_20261120",
+            "shanks": [
+                0,
+                1,
+                2,
+                3
+            ],
+            "animal_id": "B4-NR3",
+            "direct_sort": true,
+            "device_type": "NET-EBL-4-512_GCv2",
+            "source_format": "spikegadgets",
+            "remove_artifacts": false
+        }
+    ]
+}
