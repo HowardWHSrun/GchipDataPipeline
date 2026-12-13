@@ -10,10 +10,14 @@ here) and the bad-channel classifier (`auto_bad_ch.py`).
 ```text
 preprocessing/
   local_config.py        reads machine paths from ../config.local.json (never committed)
-  rec2nwb/               .rec -> per-shank NWB (rec2nwb_interp), or lazy direct
-                         recordings with no NWB (direct_recording); DIO/gap export (trodes_dio_gui)
-    mapping/             NET-EBL-4-512_GCv2 probe map; see mapping/README.md before trusting depth
-    device_types.json    animal -> probe map
+  rec2nwb/
+    rec2nwb_interp.py    .rec -> per-shank NWB (the conversion script)
+    utils/               everything it uses: read_rec (spikegadgets), lazy direct recordings
+                         with no NWB (direct_recording), DIO/gap export (trodes_dio_gui),
+                         per-animal rate and gain (acquisition), probe loading (probes)
+      mapping/           NET-EBL-4-512_GCv2 probe map; see mapping/README.md before trusting depth
+      device_types.json  animal -> probe map
+      params.json        default sampling rate for .rec files
   bad_ch_screen/         screen_bad_ch.py (interactive bad-channel screen, with suggestions)
   sorting/
     recording/           MountainSort 5 per shank (MsSorting.py) with lazy artifact repair
@@ -47,7 +51,7 @@ its own checkboxes; Select All covers the whole shank.
 (`detect_bad_channels`, `coherence+psd`) flags on the first 60 s of each shank: blue = dead, red =
 noise, orange = outside the brain. The label is added after the channel name too. Suggestions are never
 ticked; you still decide. They are saved as `bad_ch_candidates.json` in the screening output
-folder, never next to the recording. The settings are in `rec2nwb/preproc_func.py`
+folder, never next to the recording. The settings are in `rec2nwb/utils/preproc_func.py`
 (`find_bad_ch_candidates`). On B4-NR3 20261120 it flagged 7-19 of 128 channels per shank. These
 were quiet (about 4 µV against 11 µV) and nearly copied one other channel (r about 0.85), which
 fits shorted or disconnected contacts.
@@ -63,7 +67,7 @@ fits shorted or disconnected contacts.
   server.
 - **Output layout** is still `sortout/<animal>/<animal>_<session>/shank<N>/sorting_results_<time>/`,
   not `derived/<YYYY>/<session>/<stem>/sort_<commit>/`.
-- **Sampling rate and gain**: G-chip `.rec` headers get both wrong. `rec2nwb/acquisition.py` holds
+- **Sampling rate and gain**: G-chip `.rec` headers get both wrong. `rec2nwb/utils/acquisition.py` holds
   the true values per animal (B4-NR3: 31,250 Hz, 0.4166 / 2 = 0.2083 µV per step; GC-v2-2:
   31,250 Hz). The converter, direct sorting and the screen all use it. Add each new G-chip animal
   there. B4-NR3 NWBs converted before 2026-12-13 are labelled 30 kHz and 0.195 µV per step, so

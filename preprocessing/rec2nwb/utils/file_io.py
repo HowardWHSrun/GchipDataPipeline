@@ -66,7 +66,7 @@ def setup_spikegadget_files(data_file: Path, recording_method: str,
     Copy params.json (and optionally geom.csv) next to the data file so
     SpikeInterface can find them.
     """
-    script_dir = Path(__file__).resolve().parent.parent  # rec2nwb/
+    script_dir = Path(__file__).resolve().parent  # rec2nwb/utils/
     params_path = script_dir / "params.json"
 
     if recording_method == 'spikegadget':
@@ -79,8 +79,8 @@ def setup_spikegadget_files(data_file: Path, recording_method: str,
 
 
 def get_sampling_rate_from_params() -> float:
-    """Read sampling rate from params.json located in rec2nwb/."""
-    params_file = Path(__file__).resolve().parent.parent / "params.json"
+    """Read sampling rate from params.json located in rec2nwb/utils/."""
+    params_file = Path(__file__).resolve().parent / "params.json"
     if params_file.exists():
         with open(params_file, 'r') as f:
             params = json.load(f)

@@ -7,7 +7,7 @@
             "si_units": "um",
             "annotations": {
                 "name": "NET-EBL-4-512-GCv2",
-                "wiring": "device_channel_indices are the .rec header hwChan numbers (file position 0-511), as in gcv2-stimulation-analysis configs/channel_map.csv; rec2nwb.spikegadgets.read_rec names channels by them"
+                "wiring": "device_channel_indices are the .rec header hwChan numbers (file position 0-511), as in gcv2-stimulation-analysis configs/channel_map.csv; rec2nwb.utils.spikegadgets.read_rec names channels by them"
             },
             "contact_annotations": {},
             "contact_positions": [

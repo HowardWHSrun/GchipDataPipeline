@@ -52,10 +52,10 @@ from pathlib import Path as _Path
 _PRE = str(_Path(__file__).resolve().parents[1])  # preprocessing/
 if _PRE not in _sys.path:
     _sys.path.insert(0, _PRE)
-from rec2nwb.preproc_func import get_or_set_device_type, get_animal_id
-from rec2nwb.acquisition import ANIMAL_SAMPLING_FREQUENCIES, ANIMAL_UV_PER_BIT, DEFAULT_UV_PER_BIT
-from rec2nwb.process_func.DIO import get_dio_folders, extract_DIN
-from rec2nwb.spikegadgets import read_rec
+from rec2nwb.utils.preproc_func import get_or_set_device_type, get_animal_id
+from rec2nwb.utils.acquisition import ANIMAL_SAMPLING_FREQUENCIES, ANIMAL_UV_PER_BIT, DEFAULT_UV_PER_BIT
+from rec2nwb.utils.process_func.DIO import get_dio_folders, extract_DIN
+from rec2nwb.utils.spikegadgets import read_rec
 from rec2nwb.utils.file_io import (
     get_data_files, setup_spikegadget_files, get_sampling_rate_from_params,
     load_bad_ch,
@@ -132,7 +132,7 @@ class SpikeGadgetsRecToNWB:
                             back to 60 s if psutil is not installed.
             parallelShank: If True, all shanks share one get_traces() call per chunk.
             animal_id: Looks up a corrected sampling rate and µV gain in
-                       rec2nwb/acquisition.py; other animals keep params.json's
+                       rec2nwb/utils/acquisition.py; other animals keep params.json's
                        rate and 0.195 µV per step.
         """
         self.recording_method = 'spikegadget_rec'

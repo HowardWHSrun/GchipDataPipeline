@@ -7,7 +7,7 @@ import sys
 
 def mapping_dir():
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "rec2nwb" / "mapping"
+        return Path(sys.executable).resolve().parent / "rec2nwb" / "utils" / "mapping"
     return Path(__file__).resolve().parent / "mapping"
 
 

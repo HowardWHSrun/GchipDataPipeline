@@ -7,9 +7,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "preprocessing"))
-from rec2nwb.spikegadgets import header_hw_channels  # noqa: E402
+from rec2nwb.utils.spikegadgets import header_hw_channels  # noqa: E402
 
-GCV2_MAP = ROOT / "preprocessing" / "rec2nwb" / "mapping" / "NET-EBL-4-512_GCv2.probeinterface.json"
+GCV2_MAP = ROOT / "preprocessing" / "rec2nwb" / "utils" / "mapping" / "NET-EBL-4-512_GCv2.probeinterface.json"
 
 
 class GChipChannelNumbers(unittest.TestCase):

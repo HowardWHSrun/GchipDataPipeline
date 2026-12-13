@@ -14,11 +14,11 @@ from pathlib import Path as _Path
 _PRE = str(_Path(__file__).resolve().parents[1])  # preprocessing/
 if _PRE not in _sys.path:
     _sys.path.insert(0, _PRE)
-from rec2nwb.preproc_func import get_or_set_device_type, get_animal_id, find_bad_ch_candidates
-from rec2nwb.probes import probe_for_channels
-from rec2nwb.spikegadgets import read_rec
-from rec2nwb.direct_recording import SamplingFrequencyRecording
-from rec2nwb.acquisition import ANIMAL_SAMPLING_FREQUENCIES, ANIMAL_UV_PER_BIT
+from rec2nwb.utils.preproc_func import get_or_set_device_type, get_animal_id, find_bad_ch_candidates
+from rec2nwb.utils.probes import probe_for_channels
+from rec2nwb.utils.spikegadgets import read_rec
+from rec2nwb.utils.direct_recording import SamplingFrequencyRecording
+from rec2nwb.utils.acquisition import ANIMAL_SAMPLING_FREQUENCIES, ANIMAL_UV_PER_BIT
 from rec2nwb.utils.file_io import load_bad_ch, merge_bad_ch
 from sorting.recording.ss_proc_func import get_sortout_folder
 
@@ -107,7 +107,7 @@ class BadChannelScreener:
         match the names used in bad_channels.txt. Channels already marked bad
         were dropped at conversion and are not in the file.
         """
-        from rec2nwb.nwb_recording import read_nwb_recording
+        from rec2nwb.utils.nwb_recording import read_nwb_recording
         recording = read_nwb_recording(str(nwb_path))
         print(f"Recording info: {recording.get_num_channels()} channels, "
               f"{recording.get_num_samples()} samples, {recording.sampling_frequency} Hz")
@@ -129,7 +129,7 @@ class BadChannelScreener:
         """Copy params.json next to the .rec file so SpikeInterface can find it."""
         if self.recording_method != 'spikegadget_rec':
             return
-        params_path = Path(__file__).resolve().parents[1] / "rec2nwb" / "params.json"
+        params_path = Path(__file__).resolve().parents[1] / "rec2nwb" / "utils" / "params.json"
         if params_path.exists():
             shutil.copy2(params_path, data_file.parent)
         else:

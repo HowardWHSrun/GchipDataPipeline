@@ -5,7 +5,7 @@ Channel-map loading and electrode DataFrame construction.
 import json
 import numpy as np
 import pandas as pd
-from rec2nwb.probes import load_probes, probe_for_channels
+from rec2nwb.utils.probes import load_probes, probe_for_channels
 
 
 def get_all_shanks(device_type: str) -> list:

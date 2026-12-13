@@ -10,7 +10,7 @@ numbers. Neo ≥ 0.14 does not: the GChip header has `chanPerChip="0"`, so it
 assumes 32-channel Intan chips and gives file position `p` the id
 `(p % 16) * 32 + p // 16`. Checked on the B4-NR3 20261120 `.rec`: the samples are
 the same, only the names differ. Every `.rec` in this package is therefore opened with
-`rec2nwb.spikegadgets.read_rec`, which renames the channels of a
+`rec2nwb.utils.spikegadgets.read_rec`, which renames the channels of a
 `chanPerChip="0"` file back to the header's `hwChan`. The map needs no
 conversion. Always open `.rec` files with `read_rec`, never
 `se.read_spikegadgets` directly.
@@ -34,7 +34,7 @@ Use globally unique shank and contact IDs when supplying multiple probes.
 
 NWB conversion saves contact ID, shape, JSON shape parameters, shank ID, and
 original acquisition index as electrode columns. Pipeline NWB readers restore
-the ProbeInterface geometry using `rec2nwb.nwb_recording.read_nwb_recording`.
+the ProbeInterface geometry using `rec2nwb.utils.nwb_recording.read_nwb_recording`.
 Older NWBs continue to load with their existing locations; they do not gain
 contact geometry retroactively.
 

@@ -17,9 +17,9 @@ import pandas as pd
 import spikeinterface as si
 import spikeinterface.extractors as se
 from probeinterface import Probe
-from rec2nwb.probes import probe_for_channels
-from rec2nwb.spikegadgets import read_rec
-from rec2nwb.session_id import parse_session_info
+from rec2nwb.utils.probes import probe_for_channels
+from rec2nwb.utils.spikegadgets import read_rec
+from rec2nwb.utils.session_id import parse_session_info
 from spikeinterface.core import BaseRecording, BaseRecordingSegment
 
 from rec2nwb.rec2nwb_interp import SpikeGadgetsRecToNWB
@@ -40,7 +40,7 @@ from rec2nwb.utils.file_io import (
 # ---------------------------------------------------------------------------
 
 # Rates and µV gains that a .rec header gets wrong, per animal (shared with the converter)
-from rec2nwb.acquisition import ANIMAL_SAMPLING_FREQUENCIES, ANIMAL_UV_PER_BIT
+from rec2nwb.utils.acquisition import ANIMAL_SAMPLING_FREQUENCIES, ANIMAL_UV_PER_BIT
 
 
 class _SamplingFrequencySegment(BaseRecordingSegment):
@@ -315,7 +315,7 @@ def build_sortable_recording(
     shank : int
         Shank index (e.g. 0–7 for an 8-shank probe).
     device_type : str
-        Probe map name under ``rec2nwb/mapping/`` (e.g. ``"8shank32"``).
+        Probe map name under ``rec2nwb/utils/mapping/`` (e.g. ``"8shank32"``).
     impedance_path : Path, optional
         Optional impedance CSV used to attach impedance values / verify channel
         names. Same semantics as the NWB pipeline.
@@ -443,7 +443,7 @@ def build_sortable_recording_intan(
     shank : int
         Shank index.
     device_type : str
-        Probe map name under ``rec2nwb/mapping/`` (e.g. ``"4shank16intan"``).
+        Probe map name under ``rec2nwb/utils/mapping/`` (e.g. ``"4shank16intan"``).
     impedance_path : Path, optional
         Optional impedance CSV whose ``Channel Name`` column supplies channel IDs
         (e.g. ``"A-000"``) to select, mirroring the NWB pipeline. **Not required:**

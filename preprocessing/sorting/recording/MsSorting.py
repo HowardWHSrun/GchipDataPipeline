@@ -3,7 +3,7 @@ from pathlib import Path as _Path
 _PRE = str(_Path(__file__).resolve().parents[2])  # preprocessing/
 if _PRE not in _sys.path:
     _sys.path.insert(0, _PRE)
-from rec2nwb.nwb_recording import read_nwb_recording
+from rec2nwb.utils.nwb_recording import read_nwb_recording
 import os
 import sys
 import time
@@ -21,7 +21,7 @@ import spikeinterface.preprocessing as sp
 import spikeinterface.widgets as sw
 import mountainsort5 as ms5
 from sorting.recording.Timer import Timer
-from rec2nwb.preproc_func import parse_session_info
+from rec2nwb.utils.preproc_func import parse_session_info
 
 from sorting.recording.artifact_utils import (detect_artifacts_recording,
                                           LazyArtifactRepairRecording)
@@ -503,9 +503,9 @@ def main(rec_folder=None, sorter_params=None, shanks=None, animal_id="", sortout
         If True, build the per-shank recording directly from .rec files
         (no NWB step). If False (default), read the existing per-shank NWB.
     device_type : str, optional
-        Probe mapping CSV stem under rec2nwb/mapping/ (e.g. "8shank32").
+        Probe mapping CSV stem under rec2nwb/utils/mapping/ (e.g. "8shank32").
         Only used when direct_sort=True. If omitted, falls back to looking
-        up animal_id in rec2nwb/device_types.json.
+        up animal_id in rec2nwb/utils/device_types.json.
     impedance_path : str or Path, optional
         Optional impedance CSV (only honoured when direct_sort=True). For Intan it
         supplies channel IDs via its 'Channel Name' column; if omitted, Intan
@@ -541,12 +541,12 @@ def main(rec_folder=None, sorter_params=None, shanks=None, animal_id="", sortout
 
     # --- Direct-sort prep (only when enabled) ---
     if direct_sort:
-        from rec2nwb.direct_recording import (build_sortable_recording,
+        from rec2nwb.utils.direct_recording import (build_sortable_recording,
                                               build_sortable_recording_intan)
         from rec2nwb.utils.file_io import load_bad_ch
         if device_type is None:
             # Fall back to the persisted animal_id → device_type map.
-            dt_map_path = Path(__file__).resolve().parents[2] / "rec2nwb" / "device_types.json"
+            dt_map_path = Path(__file__).resolve().parents[2] / "rec2nwb" / "utils" / "device_types.json"
             if dt_map_path.exists():
                 with open(dt_map_path, "r") as _f:
                     _dt_map = json.load(_f)
@@ -651,7 +651,7 @@ def process_from_json(json_file="MsSortingFiles.local.json"):
                 "animal_id": "M001",
                 "direct_sort": true,        # optional per-recording override
                 "device_type": "8shank32",  # optional; auto-looked up from
-                                            # rec2nwb/device_types.json by
+                                            # rec2nwb/utils/device_types.json by
                                             # animal_id if omitted
                 "source_format": "intan",   # optional; "spikegadgets" or "intan".
                                             # Inferred from device_type if omitted.
@@ -665,9 +665,9 @@ def process_from_json(json_file="MsSortingFiles.local.json"):
     direct_sort=True: builds the per-shank recording directly from raw files
     (skips NWB write):
       - source_format="spikegadgets" (.rec) ->
-        rec2nwb.direct_recording.build_sortable_recording
+        rec2nwb.utils.direct_recording.build_sortable_recording
       - source_format="intan" (.rhd/.rhs) ->
-        rec2nwb.direct_recording.build_sortable_recording_intan
+        rec2nwb.utils.direct_recording.build_sortable_recording_intan
     ``source_format`` may be set globally or per-recording; if omitted it is
     inferred from device_type (names ending in "intan" -> intan).
     """

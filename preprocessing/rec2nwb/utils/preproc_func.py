@@ -9,7 +9,7 @@ from pathlib import Path
 
 # Lives in its own stdlib-only module so callers that just need to read a
 # session name (pipeline_gui.py) do not have to import spikeinterface.
-from rec2nwb.session_id import parse_session_info
+from rec2nwb.utils.session_id import parse_session_info
 
 def get_animal_id(data_folder):
     """Get animal ID with user confirmation."""
@@ -42,7 +42,7 @@ def choose_device_type(animal_id: str) -> str:
     probe map names inside ./mapping (ignores any files starting with ._).
     Returns the chosen stem (string).
     """
-    from rec2nwb.probes import list_device_types
+    from rec2nwb.utils.probes import list_device_types
     choices = list_device_types()
     if not choices:
         raise FileNotFoundError("No probe maps found")
