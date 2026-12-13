@@ -1,4 +1,6 @@
 {
   "dest": "/Volumes/LABSERVER/gchip_data  or  labserver:gchip_data (an rclone remote)",
-  "by": "your initials"
+  "by": "your initials",
+  "sortout": "folder where preprocessing/sorting writes sorted output",
+  "trodesexport": "full path to trodesexport.exe, if not in C:\\Program Files\\Trodes"
 }
