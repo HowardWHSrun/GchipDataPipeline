@@ -1,4 +1,4 @@
 animal_id,species,notes
 none,none,bench or simulated recording; no animal
 unk,unknown,legacy recordings only: the animal was not written down
-m1015,mouse,"location: visual cortex, depth 1.7 mm; lab mouse implanted 15 Oct 2026 by Xiaorong with chip V2-B3-1 (no reference); ID given 12 Dec 2026 (Howard: lab mice; source Weinan's Oct 19 analysis notes); sex and age not written down"
+m1015,mouse,"location: visual cortex, depth 1.7 mm; lab mouse implanted 15 Oct 2026 by Xiaorong with chip V2-B3-1 (no reference); ID given 12 Dec 2026 (Howard: lab mice; source Weinan's Oct 19 analysis notes); sex and age not written down; its 4 recordings (16 Oct to 3 Nov) carry the chip ID v2-b3-1, like every recording before 14 Dec 2026"

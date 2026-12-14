@@ -19,7 +19,9 @@ Every G-chip recording on the server has one name, made by `tools/gchip.py`. The
 | 5 | `experiments` | What else was going on, codes from [`registry/experiments.csv`](registry/experiments.csv), sorted, joined with `+`. `none` when nothing else was done; `unk` only for old recordings where it was never written down. | `none`, `saline`, `resistor-load+saline` |
 | 6 | `system` | What recorded it, an ID from [`registry/systems.csv`](registry/systems.csv). | `trodes`, `labtools-fpga` |
 | 7 | `run` | `r01`, `r02`, … in start-time order within the session folder. | `r03` |
-| | `ext` | The original file type, lower case: `.rec` `.dat` `.pkt` `.bin` `.spikes`. | `.dat` |
+| | `ext` | `.nwb` on the server (a lossless copy; the original rebuilds byte for byte), otherwise the original file type, lower case: `.rec` `.dat` `.pkt` `.bin` `.spikes`. | `.nwb` |
+
+**No animal ID: the chip ID stands in, written once.** When a recording's animal has no ID of its own, the chip ID is used as the animal ID (Xiaorong, 14 Dec 2026) and appears once: `<start>_<chip>_<stim>_<experiments>_<system>_r<run><ext>`, in folder `<YYYYMMDD>_<chip>/`, with `animal` = `device` = the chip ID in `session.json`. Example: `20261016-152411_v2-b3-1_nostim_none_trodes_r01.nwb`. Every recording uploaded before 14 Dec 2026 is named this way, because none had an animal ID written down. New recordings use the full form with the animal's own ID.
 
 Characters: lower-case letters, digits, `-` inside a field, `_` only between fields, `+` only between experiment codes. No spaces, no capitals, no dates written any other way.
 
@@ -42,6 +44,7 @@ The stimulation pattern itself is kept once, in this repository, as `stim_patter
 gchip_data/                                 on the lab server, never in this repository
   incoming/<YYYY-MM-DD>_<source>/           old data copied as received (Box, Drive), original names
   raw/<YYYY>/<YYYYMMDD>_<animal>_<device>/  one folder per session: one animal (or bench set-up) and device on one day
+                                            (<YYYYMMDD>_<chip>/ when the chip ID stands in for the animal)
     session.json
     <recording files and their sidecars>
   derived/<YYYY>/<session>/<stem>/<step>_<commit>/
@@ -49,7 +52,7 @@ gchip_data/                                 on the lab server, never in this rep
     <outputs>
 ```
 
-- `raw/` is read-only after upload: nothing in it is renamed, edited or deleted.
+- `raw/` is read-only after upload: nothing in it is renamed, edited or deleted. One exception so far: on 14 Dec 2026 every recording was renamed once to carry the chip ID in place of the missing animal ID. Each `meta.json` keeps the earlier name in `renamed_from`; the file contents did not change, and the identifiers stored inside each NWB file still carry the earlier name.
 - `derived/` holds everything computed from raw data. `<step>` comes from [`registry/steps.csv`](registry/steps.csv); `<commit>` is the first 7 characters of the analysis code's git commit, so every result says which code made it. A derived folder can always be deleted and rebuilt.
 
 ## session.json: what the name cannot hold

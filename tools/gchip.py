@@ -35,22 +35,47 @@ import tempfile
 import time
 from pathlib import Path
 
-TOOL_VERSION = "1.3.0"
+TOOL_VERSION = "1.4.0"
 REPO = Path(__file__).resolve().parent.parent
 
 CODE = r"[a-z0-9]+(?:-[a-z0-9]+)*"
 CODE_RE = re.compile(rf"^{CODE}$")
-NAME_RE = re.compile(
-    rf"^(?P<start>\d{{8}}-\d{{6}})"
-    rf"_(?P<animal>{CODE})"
-    rf"_(?P<device>{CODE})"
+_NAME_TAIL = (
     rf"_(?P<stim>nostim|stim-unk|stim-p[0-9a-f]{{6}})"
     rf"_(?P<exp>{CODE}(?:\+{CODE})*)"
     rf"_(?P<system>{CODE})"
     rf"_r(?P<run>\d{{2}})"
     rf"(?P<ext>(?:\.[a-z0-9]+)+)$"
 )
-SESSION_RE = re.compile(rf"^(?P<date>\d{{8}})_(?P<animal>{CODE})_(?P<device>{CODE})$")
+
+
+class _Fields(dict):
+    def groupdict(self):
+        return dict(self)
+
+
+class _TwoForms:
+    """The full form names the animal and the device. When the animal has no ID of its own, the chip ID
+    stands in for it and is written once (NAMING.md, 14 Dec 2026); the short form then has device = animal."""
+
+    def __init__(self, full: str, short: str):
+        self.full, self.short = re.compile(full), re.compile(short)
+
+    def match(self, text: str):
+        m = self.full.match(text)
+        if m:
+            return _Fields(m.groupdict(), chip_only=False)
+        m = self.short.match(text)
+        if m:
+            d = m.groupdict()
+            return _Fields(d, device=d["animal"], chip_only=True)
+        return None
+
+
+NAME_RE = _TwoForms(rf"^(?P<start>\d{{8}}-\d{{6}})_(?P<animal>{CODE})_(?P<device>{CODE})" + _NAME_TAIL,
+                    rf"^(?P<start>\d{{8}}-\d{{6}})_(?P<animal>{CODE})" + _NAME_TAIL)
+SESSION_RE = _TwoForms(rf"^(?P<date>\d{{8}})_(?P<animal>{CODE})_(?P<device>{CODE})$",
+                       rf"^(?P<date>\d{{8}})_(?P<animal>{CODE})$")
 DERIVED_RE = re.compile(rf"^(?P<step>{CODE})_(?P<commit>[0-9a-f]{{7}})$")
 PATTERN_ID_RE = re.compile(r"^p[0-9a-f]{6}$")
 TS_IN_NAME = re.compile(r"(20\d{6})[_-]?(\d{6})")
@@ -164,8 +189,10 @@ def add_registry_row(repo: Path, kind: str, new_id: str, values: dict) -> dict:
 
 def build_name(start: dt.datetime, animal: str, device: str, stim: str,
                experiments: list, system: str, run: int, ext: str) -> str:
+    """animal == device means the animal has no ID of its own and the chip ID stands in: written once."""
     exp = "+".join(sorted(set(experiments)))
-    return f"{start:%Y%m%d-%H%M%S}_{animal}_{device}_{stim}_{exp}_{system}_r{run:02d}{ext}"
+    who = animal if animal == device else f"{animal}_{device}"
+    return f"{start:%Y%m%d-%H%M%S}_{who}_{stim}_{exp}_{system}_r{run:02d}{ext}"
 
 
 def parse_name(name: str) -> dict:
@@ -190,8 +217,12 @@ def validate_name(name: str, regs: dict) -> list:
     except ValueError:
         errors.append(f"{name}: start {f['start']} is not a real date and time")
     for field, reg in (("animal", "animals"), ("device", "devices"), ("system", "systems")):
+        if field == "animal" and f["chip_only"]:
+            continue  # the chip ID stands in for an animal with no ID; checked as the device
         if f[field] not in regs[reg]:
             errors.append(f"{name}: {field} {f[field]!r} is not in registry/{reg}.csv")
+    if not f["chip_only"] and f["animal"] == f["device"]:
+        errors.append(f"{name}: when the chip ID stands in for the animal, write it once")
     errors += experiment_errors(f["experiments"], regs, name)
     if "+".join(f["experiments"]) != "+".join(sorted(set(f["experiments"]))):
         errors.append(f"{name}: experiment codes must be sorted and not repeated")
@@ -224,7 +255,7 @@ def session_template() -> dict:
         "schema": SESSION_SCHEMA,
         "date": "YYYY-MM-DD",
         "people": ["initials of everyone running the session"],
-        "animal": "animal ID from registry/animals.csv, or none",
+        "animal": "animal ID from registry/animals.csv, or none; no animal ID: the chip ID (same as device)",
         "device": "chip/probe ID from registry/devices.csv",
         "system": "trodes | labtools-sg | labtools-fpga | labtools-sim",
         "experiments": ["codes from registry/experiments.csv, or none"],
@@ -266,6 +297,8 @@ def validate_session(s: dict, regs: dict) -> list:
             isinstance(p, str) and p.strip() for p in s["people"]):
         errors.append("session.json: people must be a non-empty list of names or initials")
     for field, reg in (("animal", "animals"), ("device", "devices"), ("system", "systems")):
+        if field == "animal" and s["animal"] == s["device"]:
+            continue  # no animal ID: the chip ID stands in, checked as the device
         if s[field] not in regs[reg]:
             errors.append(f"session.json: {field} {s[field]!r} is not in registry/{reg}.csv")
     if not isinstance(s["experiments"], list):
@@ -287,7 +320,8 @@ def validate_session(s: dict, regs: dict) -> list:
 
 
 def session_folder(s: dict) -> str:
-    return f"{dt.date.fromisoformat(s['date']):%Y%m%d}_{s['animal']}_{s['device']}"
+    who = s["animal"] if s["animal"] == s["device"] else f"{s['animal']}_{s['device']}"
+    return f"{dt.date.fromisoformat(s['date']):%Y%m%d}_{who}"
 
 
 def build_session(files: list, regs: dict, people: list, animal: str, device: str, system: str,
@@ -1134,7 +1168,8 @@ QUESTIONS = [
     {"id": "people", "flag": "--people HW,XR", "kind": "list", "required": True,
      "ask": "Who ran the session? Initials; the first person is responsible for the upload."},
     {"id": "animal", "flag": "--animal ID", "kind": "choice", "registry": "animals", "required": True,
-     "ask": "Which animal? 'none' for bench or simulated data.",
+     "ask": "Which animal? 'none' for bench or simulated data. No animal ID (old recordings): "
+            "give the chip ID here and as the device.",
      "new": "a new animal: ask for its ID and species, then gchip.py add animal ID --set species=..."},
     {"id": "device", "flag": "--device ID", "kind": "choice", "registry": "devices", "required": True,
      "ask": "Which chip/probe assembly?",
@@ -1294,8 +1329,8 @@ def upload_wizard(paths: list, repo: Path = REPO, dest_spec: str = None, inp=inp
                 part = part.strip()
                 if part.isdigit() and 1 <= int(part) <= len(opts):
                     picked.append(opts[int(part) - 1]["id"])
-                elif part in regs[reg]:
-                    picked.append(part)
+                elif part in regs[reg] or (q["id"] == "animal" and part in regs["devices"]):
+                    picked.append(part)  # a chip ID may stand in for an animal with no ID
                 elif part and q["id"] in ("animal", "device") and not multi:
                     if yes(f"{part} is new. Add it to registry/{reg}.csv?"):
                         kind = q["id"]

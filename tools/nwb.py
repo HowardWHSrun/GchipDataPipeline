@@ -119,8 +119,10 @@ def from_counts(lay: dict, counts: np.ndarray) -> np.ndarray:
 
 # ---------------------------------------------------------------- metadata
 
-NAME_RE = re.compile(r"^(?P<start>\d{8}-\d{6})_(?P<animal>[a-z0-9-]+)_(?P<device>[a-z0-9-]+)_"
-                     r"(?P<stim>[a-z0-9-]+)_(?P<exps>[a-z0-9+-]+)_(?P<system>[a-z0-9-]+)_r(?P<run>\d{2})$")
+# The device is left out of the name when the chip ID stands in for an animal with no ID (NAMING.md).
+NAME_RE = re.compile(r"^(?P<start>\d{8}-\d{6})_(?P<animal>[a-z0-9-]+)_(?:(?P<device>[a-z0-9-]+)_)?"
+                     r"(?P<stim>nostim|stim-unk|stim-p[0-9a-f]{6})_(?P<exps>[a-z0-9+-]+)_(?P<system>[a-z0-9-]+)"
+                     r"_r(?P<run>\d{2})$")
 
 
 def electrodes(device: str) -> list[dict]:
@@ -146,6 +148,7 @@ def build_nwb(out: Path, lay: dict, name: str, session: dict, original: str, rat
     if not m:
         raise ConversionError(f"not a pipeline name: {name}")
     f = m.groupdict()
+    f["device"] = f["device"] or session.get("device") or f["animal"]
     start = dt.datetime.strptime(f["start"], "%Y%m%d-%H%M%S").replace(tzinfo=ZoneInfo(TZ))
     notes = session.get("notes", "")
     people = [p for p in session.get("people", []) if p != "unk"]

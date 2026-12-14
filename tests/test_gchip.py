@@ -573,5 +573,39 @@ class InterviewTests(unittest.TestCase):
         self.assertEqual((ROOT / "catalog" / "catalog.csv").read_bytes(), before)
 
 
+class ChipOnlyTests(unittest.TestCase):
+    """No animal ID: the chip ID stands in for the animal and is written once (NAMING.md, 14 Dec 2026)."""
+
+    def setUp(self):
+        self.sb = Sandbox()
+
+    def tearDown(self):
+        self.sb.close()
+
+    def test_short_form_round_trip(self):
+        regs = gchip.load_registries(self.sb.repo)
+        name = gchip.build_name(dt.datetime(2026, 12, 10, 14, 5, 9), "gc5-1", "gc5-1", "nostim", ["none"],
+                                "labtools-fpga", 1, ".nwb")
+        self.assertEqual(name, "20261210-140509_gc5-1_nostim_none_labtools-fpga_r01.nwb")
+        f = gchip.parse_name(name)
+        self.assertEqual((f["animal"], f["device"], f["chip_only"]), ("gc5-1", "gc5-1", True))
+        self.assertEqual(gchip.validate_name(name, regs), [])
+        self.assertFalse(gchip.parse_name("20261210-140509_r101_gc5-1_nostim_none_trodes_r01.dat")["chip_only"])
+        self.assertNotEqual(gchip.validate_name(                                  # written twice
+            "20261210-140509_gc5-1_gc5-1_nostim_none_labtools-fpga_r01.nwb", regs), [])
+        self.assertNotEqual(gchip.validate_name(                                  # chip not registered
+            "20261210-140509_gc9-9_nostim_none_labtools-fpga_r01.nwb", regs), [])
+
+    def test_upload_and_check_with_chip_as_animal(self):
+        rec = self.sb.recording("hsdata_20261210_140509.dat", started="2026-12-10 14:05:09")
+        rows = self.sb.ingest([rec], self.sb.session(animal="gc5-1", device="gc5-1"))
+        self.assertEqual(rows[0]["path"], "raw/2026/20261210_gc5-1/20261210-140509_gc5-1_nostim_none_labtools-fpga_r01.dat")
+        self.assertEqual((rows[0]["animal"], rows[0]["device"]), ("gc5-1", "gc5-1"))
+        self.assertEqual(gchip.check(self.sb.repo, str(self.sb.dest)), [])
+        rec2 = self.sb.recording("hsdata_20261210_150000.dat", started="2026-12-10 15:00:00", content=b"z" * 50)
+        rows2 = self.sb.ingest([rec2], self.sb.session())                       # full form, same day
+        self.assertTrue(rows2[0]["path"].startswith("raw/2026/20261210_r101_gc5-1/"))
+        self.assertEqual(gchip.check(self.sb.repo, str(self.sb.dest)), [])
+
 if __name__ == "__main__":
     unittest.main()

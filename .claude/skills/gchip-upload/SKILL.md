@@ -29,6 +29,8 @@ session or a file name; a "suggested" answer is only a suggestion to confirm.
   suggested answer first with "(suggested)"; the person can always type their own answer. For a
   long list (animals, devices), offer the likely ones and let them type another.
 - No AskUserQuestion: ask in plain text, numbered, all at once.
+- No animal ID (old recordings): the chip ID stands in. Pass it as both `--animal` and `--device`; the
+  name then carries it once.
 - New animal or device: ask for its ID and species (animal) or chip and probe (device), then
   `python3 tools/gchip.py add animal <id> --set species=<...>`. New experiment, system or step
   codes come from Howard or Xiaorong only.
