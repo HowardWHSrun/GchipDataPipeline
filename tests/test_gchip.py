@@ -1,10 +1,12 @@
 """Tests for tools/gchip.py. Run: python3 -m unittest discover -s tests -v"""
 import contextlib
 import csv
+import hashlib
 import io
 import datetime as dt
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,6 +17,9 @@ sys.path.insert(0, str(ROOT / "tools"))
 import gchip  # noqa: E402
 
 
+NWB_PY = Path.home() / "kicad_work/gchip_nwb_venv/bin/python"
+
+
 class Sandbox:
     """A copy of the repo's registries plus a fake destination and fake recordings."""
 
@@ -23,7 +28,9 @@ class Sandbox:
         self.repo = self.tmp / "repo"
         shutil.copytree(ROOT / "registry", self.repo / "registry")
         (self.repo / "catalog").mkdir()
-        shutil.copy(ROOT / "catalog" / "catalog.csv", self.repo / "catalog" / "catalog.csv")
+        # header only: the real catalog grows with every upload
+        header = (ROOT / "catalog" / "catalog.csv").read_text().splitlines()[0]
+        (self.repo / "catalog" / "catalog.csv").write_text(header + "\n")
         with (self.repo / "registry" / "animals.csv").open("a") as f:
             f.write("r101,rat,test animal\n")
         with (self.repo / "registry" / "devices.csv").open("a") as f:
@@ -257,6 +264,176 @@ class InterviewTests(unittest.TestCase):
         self.assertTrue((self.sb.repo / "stim_patterns" / f"{gchip.pattern_id(pat)}.csv").is_file())
         with self.assertRaises(gchip.GchipError):
             gchip.parse_for([["x.dat", "stimulate"]])
+
+    def test_old_recordings_can_say_not_recorded(self):
+        rec = self.sb.recording("hsdata_20261210_140509.dat", started="2026-12-10 14:05:09")
+        rows = self.sb.ingest([rec], self.sb.session(stimulation="unk", experiments=["unk"]))
+        self.assertEqual(rows[0]["name"], "20261210-140509_r101_gc5-1_stim-unk_unk_labtools-fpga_r01.dat")
+        self.assertEqual(gchip.check(self.sb.repo, str(self.sb.dest)), [])
+        regs = gchip.load_registries(self.sb.repo)
+        with self.assertRaises(gchip.GchipError):  # unk stands alone
+            gchip.build_session([rec], regs, ["HW"], "r101", "gc5-1", "labtools-fpga",
+                                ["unk", "saline"], "x", "y", stim_unk=True)
+        with self.assertRaises(gchip.GchipError):  # one stimulation answer only
+            gchip.build_session([rec], regs, ["HW"], "r101", "gc5-1", "labtools-fpga",
+                                ["unk"], "x", "y", nostim=True, stim_unk=True)
+
+    def test_one_run_can_have_another_system(self):
+        a = self.sb.recording("hsdata_20261210_140000.dat", started="2026-12-10 14:00:00")
+        b = self.sb.recording("hsdata_20261210_150000.dat", started="2026-12-10 15:00:00", content=b"sg" * 50)
+        per = gchip.parse_for([[b.name, "sys=labtools-sg"]])
+        rows = self.sb.ingest([a, b], self.sb.session(), per_file=per)
+        self.assertIn("_labtools-fpga_r01", rows[0]["name"])
+        self.assertIn("_labtools-sg_r02", rows[1]["name"])
+        self.assertEqual(rows[1]["system"], "labtools-sg")
+        self.assertEqual(gchip.check(self.sb.repo, str(self.sb.dest)), [])
+
+    def test_nwb_names_and_refuses_move(self):
+        rec = self.sb.recording("hsdata_20261210_140509.dat", started="2026-12-10 14:05:09")
+        plans = gchip.ingest([rec], self.sb.session(system="labtools-sg"), str(self.sb.dest), "HW",
+                             repo=self.sb.repo, dry_run=True, nwb=True)
+        self.assertTrue(plans[0]["name"].endswith("_labtools-sg_r01.nwb"))
+        with self.assertRaises(gchip.GchipError):
+            gchip.ingest([rec], self.sb.session(system="labtools-sg"), str(self.sb.dest), "HW",
+                         repo=self.sb.repo, dry_run=True, nwb=True, move=True)
+
+    @unittest.skipUnless(NWB_PY.is_file(), "needs the pynwb venv (tools/nwb.py)")
+    def test_nwb_copy_rebuilds_the_original(self):
+        import random
+        rnd = random.Random(7)
+        packets = []
+        for i in range(40):
+            head = bytes(10) + i.to_bytes(4, "little")
+            words = b"".join((((rnd.randrange(4096) ^ 0x800) << 4)).to_bytes(2, "little")
+                             for _ in range(512))
+            packets.append(head + words)
+        data = b"".join(packets)
+        rec = self.sb.recording("hsdata_20261210_140509.dat", started="2026-12-10 14:05:09", content=data)
+        rows = self.sb.ingest([rec], self.sb.session(system="labtools-sg"), nwb=True)
+        stored = self.sb.dest / rows[0]["path"]
+        self.assertEqual(stored.suffix, ".nwb")
+        self.assertTrue(rec.is_file())  # the original is never touched
+        meta = json.loads(stored.with_name(stored.name[:-4] + ".meta.json").read_text())
+        self.assertEqual(meta["format"], "nwb")
+        self.assertEqual(meta["original"]["sha1"], hashlib.sha1(data).hexdigest())
+        self.assertEqual(meta["sha256"], hashlib.sha256(stored.read_bytes()).hexdigest())
+        self.assertEqual(gchip.check(self.sb.repo, str(self.sb.dest)), [])
+
+    @unittest.skipUnless(NWB_PY.is_file(), "needs the pynwb venv (tools/nwb.py)")
+    def test_resume_finishes_an_interrupted_nwb_upload(self):
+        import os
+        import random
+        from unittest import mock
+        rnd = random.Random(8)
+        data = b"".join(bytes(10) + i.to_bytes(4, "little") + b"".join(
+            (((rnd.randrange(4096) ^ 0x800) << 4)).to_bytes(2, "little") for _ in range(512))
+            for i in range(30))
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.environ["GCHIP_NWB_TMP"] = str(tmp)
+        self.addCleanup(os.environ.pop, "GCHIP_NWB_TMP", None)
+        rec = self.sb.recording("hsdata_20261210_140509.dat", started="2026-12-10 14:05:09", content=data)
+        session = self.sb.session(system="labtools-sg")
+        real = gchip.LocalDest.put_file
+
+        def stop_after_copy(dest, src, rel, adopt=False):  # the server timed out on the read-back
+            got = real(dest, src, rel, adopt)
+            if rel.endswith(".nwb"):
+                raise TimeoutError(60, "Operation timed out")
+            return got
+        with mock.patch.object(gchip.LocalDest, "put_file", stop_after_copy):
+            with self.assertRaises(OSError):
+                self.sb.ingest([rec], session, nwb=True)
+        self.assertEqual(gchip.catalog_rows(self.sb.repo), [])
+        with self.assertRaises(gchip.GchipError):  # a plain retry refuses: the name is taken
+            self.sb.ingest([rec], session, nwb=True)
+        rows = self.sb.ingest([rec], session, nwb=True, resume=True)
+        stored = self.sb.dest / rows[0]["path"]
+        meta = json.loads(stored.with_name(stored.name[:-4] + ".meta.json").read_text())
+        self.assertEqual(meta["original"]["sha1"], hashlib.sha1(data).hexdigest())
+        self.assertEqual(meta["sha256"], hashlib.sha256(stored.read_bytes()).hexdigest())
+        self.assertEqual(gchip.check(self.sb.repo, str(self.sb.dest)), [])
+        self.assertEqual(list(tmp.iterdir()), [])  # the local NWB is removed once the copy matches
+        # a different file already at the name is never taken over or overwritten
+        stored.write_bytes(b"something else")
+        with self.assertRaises(gchip.GchipError):
+            gchip.LocalDest(self.sb.dest).put_file(rec, rows[0]["path"], adopt=True)
+
+    @unittest.skipUnless(NWB_PY.is_file(), "needs the pynwb venv (tools/nwb.py)")
+    def test_to_nwb_replaces_an_original_in_raw(self):
+        import os
+        import random
+        rnd = random.Random(9)
+        data = b"".join(bytes(10) + i.to_bytes(4, "little") + b"".join(
+            (((rnd.randrange(4096) ^ 0x800) << 4)).to_bytes(2, "little") for _ in range(512))
+            for i in range(25))
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.environ["GCHIP_NWB_TMP"] = str(tmp)
+        self.addCleanup(os.environ.pop, "GCHIP_NWB_TMP", None)
+        staged = self.sb.dest / "incoming" / "drive"
+        staged.mkdir(parents=True)
+        dat = staged / "hsdata_20261210_140509.dat"
+        dat.write_bytes(data)
+        (staged / "hsdata_20261210_140509.info.json").write_text(
+            json.dumps({"started": "2026-12-10 14:05:09", "system": "FPGA board (USB 3)"}))
+        row = self.sb.ingest([dat], self.sb.session(system="labtools-sg"), move=True)[0]
+        # an original copied from a recording computer (no staged_at) goes to incoming/<date>_raw_originals
+        other = self.sb.recording("hsdata_20261210_150000.dat", started="2026-12-10 15:00:00",
+                                  content=data[: 1038 * 10])
+        row2 = self.sb.ingest([other], self.sb.session(system="labtools-sg"))[0]
+        paths = [row["path"], row2["path"]]
+        plans = gchip.to_nwb(paths, str(self.sb.dest), repo=self.sb.repo, dry_run=True)
+        self.assertEqual(plans[0]["stash"], "incoming/drive/hsdata_20261210_140509.dat")
+        self.assertTrue(plans[1]["stash"].startswith("incoming/") and
+                        plans[1]["stash"].endswith("_raw_originals/hsdata_20261210_150000.dat"))
+        self.assertTrue((self.sb.dest / row["path"]).is_file())  # the plan changes nothing
+        with self.assertRaises(gchip.GchipError):
+            gchip.to_nwb(paths, str(self.sb.dest), repo=self.sb.repo, confirm="000000")
+        done = gchip.to_nwb(paths, str(self.sb.dest), "HW", repo=self.sb.repo, confirm=plans[0]["confirm"])
+        self.assertFalse((self.sb.dest / row["path"]).exists())
+        self.assertEqual(dat.read_bytes(), data)  # the original is back where it was staged
+        self.assertEqual((self.sb.dest / plans[1]["stash"]).read_bytes(), data[: 1038 * 10])
+        stored = self.sb.dest / done[0]["path"]
+        self.assertEqual(stored.suffix, ".nwb")
+        meta = json.loads(stored.with_name(stored.name[:-4] + ".meta.json").read_text())
+        self.assertEqual((meta["format"], meta["original"]["name"]), ("nwb", "hsdata_20261210_140509.dat"))
+        self.assertEqual(meta["original"]["sha256"], row["sha256"])
+        self.assertEqual(meta["sha256"], hashlib.sha256(stored.read_bytes()).hexdigest())
+        cat = gchip.catalog_rows(self.sb.repo)
+        self.assertEqual([r["ext"] for r in cat], [".nwb", ".nwb"])
+        self.assertEqual(gchip.check(self.sb.repo, str(self.sb.dest)), [])
+        self.assertEqual(list(tmp.iterdir()), [])
+        r = subprocess.run([str(NWB_PY), "-I", str(ROOT / "tools" / "nwb.py"), "verify", str(stored)],
+                           capture_output=True, text=True)
+        self.assertEqual(json.loads(r.stdout)["sha1"], hashlib.sha1(data).hexdigest())
+        # a converted file is not in the catalog as .rec/.dat any more: a second run refuses
+        with self.assertRaises(gchip.GchipError):
+            gchip.to_nwb(paths[:1], str(self.sb.dest), repo=self.sb.repo, dry_run=True)
+
+    def test_move_renames_only_a_staged_copy(self):
+        staged = self.sb.dest / "incoming" / "box"
+        staged.mkdir(parents=True)
+        rec = staged / "20261210_140509_v2_2.rec"
+        rec.write_bytes(b"trodes" * 50)
+        data = rec.read_bytes()
+        rows = self.sb.ingest([rec], self.sb.session(system="trodes", stimulation="unk"), move=True)
+        moved = self.sb.dest / rows[0]["path"]
+        self.assertEqual(moved.read_bytes(), data)
+        self.assertFalse(rec.exists())
+        meta = json.loads(moved.with_name(moved.name[:-4] + ".meta.json").read_text())
+        self.assertEqual(meta["staged_at"], "incoming/box/20261210_140509_v2_2.rec")
+        self.assertEqual(meta["sha1"], hashlib.sha1(data).hexdigest())
+        self.assertEqual(meta["sha256"], hashlib.sha256(data).hexdigest())
+        (moved.parent / ("._" + moved.name)).write_bytes(b"\x00" * 16)  # macOS on an SMB share
+        self.assertEqual(gchip.check(self.sb.repo, str(self.sb.dest)), [])
+        # an original outside the destination is never moved, not even planned
+        orig = self.sb.recording("hsdata_20261211_150000.dat", started="2026-12-11 15:00:00")
+        with self.assertRaises(gchip.GchipError):
+            gchip.ingest([orig], self.sb.session(date="2026-12-11"), str(self.sb.dest), "HW",
+                         repo=self.sb.repo, dry_run=True, move=True)
+        self.assertTrue(orig.is_file())
+        self.assertFalse((self.sb.dest / "raw" / "2026" / "20261211_r101_gc5-1").exists())
 
     def test_new_pattern_is_only_written_after_yes(self):
         pat = self.pattern()

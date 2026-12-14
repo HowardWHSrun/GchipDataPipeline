@@ -5,3 +5,4 @@ sine-input,a signal generator drives the input (record its settings in session.j
 no-tissue,nothing connected to the electrodes
 resistor-load,stimulation into bench resistors; output measured (for example with a scope)
 simulated,data made by a simulator or the test pattern; not from a chip
+unk,not recorded (old recordings only; a person confirms it was never written down)

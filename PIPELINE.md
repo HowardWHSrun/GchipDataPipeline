@@ -35,6 +35,10 @@ python3 tools/gchip.py ingest FILES... --session S --dest D --confirm CODE
 python3 tools/gchip.py check --dest D
 ```
 
+Old data from Box or Drive: copy it as received into `incoming/<date>_<source>/` on the server (rclone, checked against Box's SHA-1), then store the recordings that matter with `ingest --nwb`: a lossless NWB copy goes into `raw/` (the original is rebuilt from it byte for byte before it counts) and the original stays in `incoming/` until a person decides. If the server drops in the middle, run the same command with `--resume`: a file already in `raw/` that is not in the catalog is kept only if it is byte-identical. (`ingest --move` renames a staged original into `raw/` instead, for labs that keep originals.)
+
+An original already in `raw/` becomes NWB with `gchip.py to-nwb <raw path>` (shows the plan and a code; run again with `--confirm <code>` after a person says yes). It rebuilds the original from the NWB, checks it against the catalog's SHA-256, then moves the original back to `incoming/` (where it was staged, else `incoming/<date>_raw_originals/`). Nothing is deleted.
+
 `--dest` is a mounted folder (`/Volumes/…`, `Z:\…`) or any [rclone](https://rclone.org) remote (`remote:path`: SFTP to the lab server, Box, Google Drive). Put it in `config.local.json` to leave it out of commands. Data goes from the recording computer to the server directly; a second copy (Box or the server's backup) is made from the server.
 
 ## Recording branch: spikes

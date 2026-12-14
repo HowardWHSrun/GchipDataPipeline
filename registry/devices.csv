@@ -1,2 +1,10 @@
 device_id,chip,probe,notes
 unk,unknown,unknown,legacy recordings only: the chip or probe was not written down
+v2-2,V2 chip 2 (batch not in the file names),unknown,"old names V2_2, v2_2, GC_V2_2, V2-2 (Weinan Box, Howard Drive); named 11 Dec 2026"
+v2-1,V2 chip 1 (batch not in the file names),unknown,"old names V2_1, V2-1; named 11 Dec 2026"
+v2-b3-1,"V2, batch 3, chip 1",unknown,"old names V2_B3_1, v2_b3_1; named 11 Dec 2026"
+b4-1,"batch 4, chip 1",unknown,old name B4_NR1 (NR = reference not connected; Howard 11 Dec: 1 is the chip number)
+b4-3,"batch 4, chip 3",unknown,old name B4_NR3 (Howard 11 Dec: 3 is the chip number)
+b3-2,"batch 3, chip 2",unknown,"old name B3-2R1 (Howard's Drive, 3 Dec); not known whether this is Weinan's v2_b3_2"
+b3-unk,"batch 3, chip number not written down",unknown,"old name B3 (22 May 2026, Trodes 2.5.0)"
+b4-unk,"batch 4, chip number not written down",unknown,"old name B4_correctamp (22 May 2026, Trodes 2.5.0)"

@@ -32,9 +32,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
-TOOL_VERSION = "1.1.0"
+TOOL_VERSION = "1.3.0"
 REPO = Path(__file__).resolve().parent.parent
 
 CODE = r"[a-z0-9]+(?:-[a-z0-9]+)*"
@@ -43,7 +44,7 @@ NAME_RE = re.compile(
     rf"^(?P<start>\d{{8}}-\d{{6}})"
     rf"_(?P<animal>{CODE})"
     rf"_(?P<device>{CODE})"
-    rf"_(?P<stim>nostim|stim-p[0-9a-f]{{6}})"
+    rf"_(?P<stim>nostim|stim-unk|stim-p[0-9a-f]{{6}})"
     rf"_(?P<exp>{CODE}(?:\+{CODE})*)"
     rf"_(?P<system>{CODE})"
     rf"_r(?P<run>\d{{2}})"
@@ -55,6 +56,7 @@ PATTERN_ID_RE = re.compile(r"^p[0-9a-f]{6}$")
 TS_IN_NAME = re.compile(r"(20\d{6})[_-]?(\d{6})")
 
 RAW_EXTS = (".rec", ".dat", ".pkt", ".bin", ".spikes")
+NAME_EXTS = RAW_EXTS + (".nwb",)  # --nwb: a lossless NWB copy is stored instead of the original
 SIDECAR_EXTS = (".meta.json", ".info.json", ".events.json", ".stim.csv", ".stdout.txt")
 SESSION_FILE = "session.json"
 SESSION_SCHEMA = "gchip-session-1"
@@ -72,6 +74,11 @@ SYSTEM_LABELS = (("fpga board", "labtools-fpga"), ("spikegadgets", "labtools-sg"
 ADDABLE = {"animal": "animals", "device": "devices", "experiment": "experiments",
            "system": "systems", "step": "steps"}
 RESERVED_IDS = {"none", "unk", "nostim"}
+
+
+def os_metadata(name: str) -> bool:
+    """macOS bookkeeping files (AppleDouble ._x on SMB shares, .DS_Store): not data, never checked."""
+    return name.startswith("._") or name == ".DS_Store"
 
 
 class GchipError(Exception):
@@ -188,11 +195,11 @@ def validate_name(name: str, regs: dict) -> list:
     errors += experiment_errors(f["experiments"], regs, name)
     if "+".join(f["experiments"]) != "+".join(sorted(set(f["experiments"]))):
         errors.append(f"{name}: experiment codes must be sorted and not repeated")
-    if f["stim"] != "nostim" and f["stim"][5:] not in regs["stim_patterns"]:
+    if f["stim"] not in ("nostim", "stim-unk") and f["stim"][5:] not in regs["stim_patterns"]:
         errors.append(f"{name}: stimulation pattern {f['stim']} is not in registry/stim_patterns.csv")
     if f["run"] < 1:
         errors.append(f"{name}: run numbers start at r01")
-    if f["ext"] not in RAW_EXTS + SIDECAR_EXTS:
+    if f["ext"] not in NAME_EXTS + SIDECAR_EXTS:
         errors.append(f"{name}: extension {f['ext']} is not a recording or sidecar extension")
     return errors
 
@@ -204,8 +211,9 @@ def experiment_errors(codes: list, regs: dict, where: str) -> list:
     for c in codes:
         if c not in regs["experiments"]:
             errors.append(f"{where}: experiment {c!r} is not in registry/experiments.csv")
-    if "none" in codes and len(codes) > 1:
-        errors.append(f"{where}: 'none' cannot be combined with other experiment codes")
+    for alone in ("none", "unk"):
+        if alone in codes and len(codes) > 1:
+            errors.append(f"{where}: '{alone}' cannot be combined with other experiment codes")
     return errors
 
 
@@ -268,9 +276,9 @@ def validate_session(s: dict, regs: dict) -> list:
         if not isinstance(s[field], str) or not s[field].strip():
             errors.append(f"session.json: {field} must say what was used (ask if unknown)")
     stim = s["stimulation"]
-    if stim is not None:
+    if stim is not None and stim != "unk":
         if not isinstance(stim, dict):
-            errors.append("session.json: stimulation must be null or an object")
+            errors.append('session.json: stimulation must be null, "unk" or an object')
         else:
             for k in ("pattern_file", "description"):
                 if not str(stim.get(k, "")).strip():
@@ -284,7 +292,7 @@ def session_folder(s: dict) -> str:
 
 def build_session(files: list, regs: dict, people: list, animal: str, device: str, system: str,
                   experiments: list, reference: str, software: str, stim_pattern=None,
-                  stim_desc=None, nostim=False, firmware="", notes="") -> dict:
+                  stim_desc=None, nostim=False, firmware="", notes="", stim_unk=False) -> dict:
     """Turn the person's answers into a session.json. Facts in the files fill the rest."""
     if not files:
         raise GchipError("name the recordings this session covers")
@@ -292,9 +300,10 @@ def build_session(files: list, regs: dict, people: list, animal: str, device: st
     starts = [f["start"] for f in facts if f.get("start")]
     if len(starts) != len(facts):
         raise GchipError("a file has no start time; ask the person and pass --start when uploading")
-    if bool(nostim) == bool(stim_pattern):
-        raise GchipError("stimulation: answer either --nostim or --stim-pattern FILE")
-    stimulation = None
+    if sum(map(bool, (nostim, stim_pattern, stim_unk))) != 1:
+        raise GchipError("stimulation: answer one of --nostim, --stim-pattern FILE or --stim-unk "
+                         "(--stim-unk only when a person confirms it was never recorded)")
+    stimulation = "unk" if stim_unk else None
     if stim_pattern:
         ppath = Path(stim_pattern).expanduser().resolve()
         if not ppath.is_file():
@@ -346,6 +355,27 @@ def write_session(s: dict, path: Path, replace: bool = False) -> Path:
 
 
 # --------------------------------------------------------------------------- source files
+
+def file_hashes(path: Path) -> tuple:
+    """SHA-256 and SHA-1 in one read (Box lists SHA-1, so a staged copy can be compared)."""
+    h, h1 = hashlib.sha256(), hashlib.sha1()
+    with Path(path).open("rb") as f:
+        for block in iter(lambda: f.read(8 << 20), b""):
+            h.update(block)
+            h1.update(block)
+    return h.hexdigest(), h1.hexdigest()
+
+
+def retry_io(fn, tries: int = 5, wait: float = 60.0):
+    """Call fn again after a pause when a network share times out (OSError); re-raise after tries."""
+    for i in range(tries):
+        try:
+            return fn()
+        except OSError:
+            if i == tries - 1:
+                raise
+            time.sleep(wait)
+
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -497,21 +527,28 @@ class LocalDest:
 
     def list(self, rel: str) -> list:
         p = self.root / rel
-        return sorted(x.name for x in p.iterdir()) if p.is_dir() else []
+        return sorted(x.name for x in p.iterdir() if not os_metadata(x.name)) if p.is_dir() else []
 
     def read_text(self, rel: str):
         p = self.root / rel
         return p.read_text(encoding="utf-8") if p.is_file() else None
 
-    def put_file(self, src: Path, rel: str) -> str:
+    def put_file(self, src: Path, rel: str, adopt: bool = False) -> str:
+        """adopt (--resume): a file already at rel is kept only if it is byte-identical to src."""
         dest = self.root / rel
         if dest.exists():
+            if adopt:
+                there = retry_io(lambda: sha256_file(dest))
+                if there == sha256_file(src):
+                    return there
+                raise GchipError(f"{rel} already exists on the destination with different content; "
+                                 "nothing overwritten, tell a person")
             raise GchipError(f"{rel} already exists on the destination; nothing overwritten")
         dest.parent.mkdir(parents=True, exist_ok=True)
         part = dest.with_name(dest.name + ".partial")
-        shutil.copyfile(src, part)
+        retry_io(lambda: shutil.copyfile(src, part))
         os.replace(part, dest)
-        return sha256_file(dest)
+        return retry_io(lambda: sha256_file(dest))
 
     def put_text(self, text: str, rel: str) -> str:
         with tempfile.TemporaryDirectory() as d:
@@ -519,12 +556,32 @@ class LocalDest:
             tmp.write_text(text, encoding="utf-8")
             return self.put_file(tmp, rel)
 
+    def staged(self, src: Path) -> bool:
+        root, srcr = self.root.resolve(), Path(src).resolve()
+        return root in srcr.parents and not any(root / d in srcr.parents for d in ("raw", "derived"))
+
+    def move_file(self, src: Path, rel: str, size: int) -> None:
+        """--move: rename a copy already staged on this destination (outside raw/) into place.
+        Never used for an original on a recording computer: the source must be inside the
+        destination tree, so the original stays wherever it came from (Box, Drive, the rig)."""
+        if not self.staged(src):
+            raise GchipError(f"--move: {src} is not a staged copy on the destination "
+                             "(it must be under the destination, outside raw/ and derived/)")
+        srcr = Path(src).resolve()
+        dest = self.root / rel
+        if dest.exists():
+            raise GchipError(f"{rel} already exists on the destination; nothing overwritten")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(srcr, dest)
+        if dest.stat().st_size != size:
+            raise GchipError(f"{rel}: size changed during the move; tell a person")
+
     def walk(self, rel: str) -> list:
         base = self.root / rel
         if not base.is_dir():
             return []
         return sorted(str(p.relative_to(self.root)).replace(os.sep, "/")
-                      for p in base.rglob("*") if p.is_file())
+                      for p in base.rglob("*") if p.is_file() and not os_metadata(p.name))
 
 
 class RcloneDest:
@@ -551,7 +608,7 @@ class RcloneDest:
         code, out, _ = self._run("cat", self._p(rel))
         return out if code == 0 and out else None
 
-    def put_file(self, src: Path, rel: str) -> str:
+    def put_file(self, src: Path, rel: str, adopt: bool = False) -> str:
         parent, name = rel.rsplit("/", 1)
         if name in self.list(parent):
             raise GchipError(f"{rel} already exists on the destination; nothing overwritten")
@@ -609,11 +666,16 @@ def catalog_rows(repo: Path) -> list:
 
 def plan_one(src: Path, session: dict, session_path: Path, regs: dict, dest, repo: Path,
              stim_pattern=None, stim_desc=None, nostim=False, experiments=None,
-             start=None, run=None, pending=()) -> dict:
+             start=None, run=None, pending=(), system=None, stim_unk=False, nwb=False,
+             resume=False) -> dict:
     """Work out one recording's name. Writes nothing."""
     ext = src.suffix.lower()
     if ext not in RAW_EXTS:
         raise GchipError(f"{src.name}: {ext} is not a recording type ({', '.join(RAW_EXTS)})")
+    if nwb and ext not in (".rec", ".dat"):
+        raise GchipError(f"{src.name}: --nwb converts Trodes .rec and Lab Tools .dat only")
+    if nwb:
+        ext = ".nwb"
     start_dt, how = find_start(src, start)
     sdate = dt.date.fromisoformat(session["date"])
     if start_dt.date() not in (sdate, sdate + dt.timedelta(days=1)):
@@ -621,10 +683,12 @@ def plan_one(src: Path, session: dict, session_path: Path, regs: dict, dest, rep
 
     stim_cfg = session["stimulation"]
     new_pattern = None
-    if nostim and stim_pattern:
-        raise GchipError("give --nostim or --stim-pattern, not both")
-    if nostim or (not stim_pattern and stim_cfg is None):
+    if sum(map(bool, (nostim, stim_pattern, stim_unk))) > 1:
+        raise GchipError("give one of --nostim, --stim-pattern or stim-unk, not several")
+    if nostim or (not stim_pattern and not stim_unk and stim_cfg is None):
         stim = "nostim"
+    elif stim_unk or (not stim_pattern and stim_cfg == "unk"):
+        stim = "stim-unk"
     else:
         if stim_pattern:
             ppath = Path(stim_pattern).expanduser()
@@ -640,7 +704,8 @@ def plan_one(src: Path, session: dict, session_path: Path, regs: dict, dest, rep
         if row and row["sha256"] != sha:
             raise GchipError(f"pattern id {pid} already belongs to a different file; tell a person")
         if not row:
-            desc = (stim_desc or (stim_cfg or {}).get("description") or "").strip()
+            desc = (stim_desc or (stim_cfg if isinstance(stim_cfg, dict) else {}).get("description")
+                    or "").strip()
             if not desc:
                 raise GchipError(f"stimulation pattern {pid} is new: ask the person for a one-line "
                                  "description (--stim-desc)")
@@ -652,17 +717,21 @@ def plan_one(src: Path, session: dict, session_path: Path, regs: dict, dest, rep
     if errs:
         raise GchipError("\n".join(errs))
 
+    system = system or session["system"]
+    if system not in regs["systems"]:
+        raise GchipError(f"{src.name}: system {system!r} is not in registry/systems.csv")
     sess = session_folder(session)
     rel_dir = f"raw/{sdate:%Y}/{sess}"
     existing = []
+    listed = {r["name"] for r in catalog_rows(repo)} if resume else None
     for n in (dest.list(rel_dir) if dest else []):
         m = NAME_RE.match(n)
-        if m and m["ext"] in RAW_EXTS:
-            existing.append(parse_name(n))
+        if m and m["ext"] in NAME_EXTS and (listed is None or n in listed):
+            existing.append(parse_name(n))  # --resume: a file not in the catalog is an interrupted upload
     existing += list(pending)
     start_key = f"{start_dt:%Y%m%d-%H%M%S}"
     for e in existing:
-        if e["start"] == start_key and e["system"] == session["system"]:
+        if e["start"] == start_key and e["system"] == system:
             raise GchipError(f"{src.name} is already uploaded (or listed twice) as {e['stem']}{e['ext']}")
     if run is None:
         later = [e for e in existing if e["start"] > start_key]
@@ -671,7 +740,7 @@ def plan_one(src: Path, session: dict, session_path: Path, regs: dict, dest, rep
                              "upload in recording order or ask a person for --run")
         run = max((e["run"] for e in existing), default=0) + 1
     name = build_name(start_dt, session["animal"], session["device"], stim, exps,
-                      session["system"], int(run), ext)
+                      system, int(run), ext)
     errs = validate_name(name, regs)
     if new_pattern:
         errs = [e for e in errs if "stimulation pattern" not in e]
@@ -680,7 +749,7 @@ def plan_one(src: Path, session: dict, session_path: Path, regs: dict, dest, rep
     stem = name[: -len(ext)]
     sidecars = {ext2: p for ext2, p in find_sidecars(src).items()}
     return {"src": src, "name": name, "stem": stem, "ext": ext, "rel_dir": rel_dir,
-            "session": sess, "start": start_dt, "start_source": how, "stim": stim,
+            "session": sess, "start": start_dt, "start_source": how, "stim": stim, "system": system,
             "experiments": exps, "run": int(run), "sidecars": sidecars,
             "new_pattern": new_pattern, "run_assumed": dest is None}
 
@@ -731,12 +800,69 @@ def format_plan(plans: list, session: dict, dest_label, code: str) -> str:
     return "\n".join(lines)
 
 
-def ingest_one(plan: dict, session: dict, dest, repo: Path, by: str) -> dict:
+def nwb_convert(src: Path, plan: dict, session: dict, regs: dict, repo: Path,
+                resume: bool = False, original_name: str = None) -> tuple:
+    """Write a lossless NWB copy of src to the local NWB folder and prove the original can be
+    rebuilt from it byte for byte. Returns (nwb path, original size/sha1/sha256)."""
+    py = config_value("nwb_python", None) or str(Path.home() / "kicad_work/gchip_nwb_venv/bin/python")
+    tmpdir = Path(config_value("nwb_tmp", None) or Path.home() / "kicad_work/nwb_tmp")
+    tmpdir.mkdir(parents=True, exist_ok=True)
+    out = tmpdir / plan["name"]
+    tool = str(Path(__file__).resolve().parent / "nwb.py")
+    if resume and out.exists():  # --resume: the NWB made before the interruption, if it still rebuilds
+        v = subprocess.run([py, "-I", tool, "verify", str(out)], capture_output=True, text=True)
+        if v.returncode == 0:
+            e = json.loads(v.stdout)["expected"]
+            if e.get("name") == (original_name or src.name) and e.get("size") == src.stat().st_size:
+                return out, {"size": e["size"], "sha1": e["sha1"], "sha256": e["sha256"]}
+    for old in (out, out.with_name(out.stem + ".partial.nwb")):
+        if old.exists():
+            old.unlink()
+    arow = regs["animals"].get(session["animal"]) or {}
+    notes = arow.get("notes", "")
+    loc = re.search(r"location:\s*([^;]+)", notes)
+    meta = dict(session, session=plan["session"], animal_notes=notes, species=arow.get("species", ""),
+                location=loc.group(1).strip() if loc else "unknown")
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(meta, f)
+    try:
+        r = subprocess.run([py, "-I", tool, "convert", str(src), str(out), "--name", plan["stem"],
+                            "--session", f.name] + (["--original-name", original_name] if original_name else []),
+                           capture_output=True, text=True)
+    finally:
+        os.unlink(f.name)
+    if r.returncode:
+        raise GchipError(f"NWB conversion of {src.name} failed; nothing uploaded:\n{r.stderr.strip()[-1500:]}")
+    info = json.loads(r.stdout[r.stdout.index("{"):])
+    v = subprocess.run([py, "-I", tool, "verify", str(out), "--sha1", info["sha1"]],
+                       capture_output=True, text=True)
+    if v.returncode:
+        out.unlink()
+        raise GchipError(f"{plan['name']}: the original could not be rebuilt from the NWB "
+                         "byte for byte; nothing uploaded, tell a person")
+    return out, info
+
+
+def ingest_one(plan: dict, session: dict, dest, repo: Path, by: str, move: bool = False,
+               nwb: bool = False, regs: dict = None, resume: bool = False) -> dict:
     src = plan["src"]
     rel_dir = plan["rel_dir"]
-    sha = sha256_file(src)
+    staged_at = (os.path.relpath(src.resolve(), dest.root.resolve())
+                 if isinstance(dest, LocalDest) and dest.staged(src) else None)
+    original = None
+    if nwb:
+        tmp_nwb, info = nwb_convert(src, plan, session, regs or load_registries(repo), repo, resume)
+        original = {"name": src.name, "bytes": info["size"], "sha1": info["sha1"],
+                    "sha256": info["sha256"], "staged_at": staged_at,
+                    "rebuilt_from_nwb": "byte for byte, SHA-1 and SHA-256 equal"}
+        sha, sha1, size = sha256_file(tmp_nwb), None, tmp_nwb.stat().st_size
+        dup = info["sha256"]
+    else:
+        size = src.stat().st_size
+        sha, sha1 = file_hashes(src)
+        dup = sha
     for row in catalog_rows(repo):
-        if row["sha256"] == sha:
+        if row["sha256"] == dup:
             raise GchipError(f"{src.name} has the same content as {row['name']}, already uploaded")
 
     sess_text = json.dumps(session, indent=2, sort_keys=True) + "\n"
@@ -747,7 +873,15 @@ def ingest_one(plan: dict, session: dict, dest, repo: Path, by: str) -> dict:
         raise GchipError(f"{rel_dir}/{SESSION_FILE} on the destination differs from yours; "
                          "a person must decide which is right")
 
-    got = dest.put_file(src, f"{rel_dir}/{plan['name']}")
+    if nwb:
+        got = dest.put_file(tmp_nwb, f"{rel_dir}/{plan['name']}", adopt=resume)
+        if got == sha:
+            tmp_nwb.unlink()
+    elif move:
+        dest.move_file(src, f"{rel_dir}/{plan['name']}", size)
+        got = sha  # a rename on one volume leaves the bytes as they were read above
+    else:
+        got = dest.put_file(src, f"{rel_dir}/{plan['name']}", adopt=resume)
     if got != sha:
         raise GchipError(f"{plan['name']}: copy does not match the original (SHA-256); "
                          "the original was not touched, tell a person")
@@ -763,13 +897,17 @@ def ingest_one(plan: dict, session: dict, dest, repo: Path, by: str) -> dict:
         "start_source": plan["start_source"],
         "animal": session["animal"],
         "device": session["device"],
-        "system": session["system"],
+        "system": plan["system"],
         "stim": plan["stim"],
         "experiments": plan["experiments"],
         "run": plan["run"],
-        "bytes": src.stat().st_size,
+        "bytes": size,
         "sha256": sha,
+        "sha1": sha1,
         "original_name": src.name,
+        "staged_at": staged_at,
+        "format": "nwb" if nwb else src.suffix.lower().lstrip("."),
+        "original": original,
         "sidecars": sorted(f"{plan['stem']}{e}" for e in plan["sidecars"]),
         "uploaded_at": now.isoformat(),
         "uploaded_by": by,
@@ -779,7 +917,7 @@ def ingest_one(plan: dict, session: dict, dest, repo: Path, by: str) -> dict:
 
     row = {"name": plan["name"], "session": plan["session"], "start": plan["start"].isoformat(),
            "animal": session["animal"], "device": session["device"], "stim": plan["stim"],
-           "experiments": "+".join(plan["experiments"]), "system": session["system"],
+           "experiments": "+".join(plan["experiments"]), "system": plan["system"],
            "run": plan["run"], "ext": plan["ext"], "bytes": meta["bytes"], "sha256": sha,
            "original_name": src.name, "path": f"{rel_dir}/{plan['name']}",
            "uploaded_at": meta["uploaded_at"], "uploaded_by": by, "tool_version": TOOL_VERSION}
@@ -788,7 +926,8 @@ def ingest_one(plan: dict, session: dict, dest, repo: Path, by: str) -> dict:
 
 
 def ingest(files: list, session_path: Path, dest_spec: str, by: str = None, repo: Path = REPO,
-           dry_run: bool = False, confirm: str = None, per_file: dict = None, **opts) -> list:
+           dry_run: bool = False, confirm: str = None, per_file: dict = None, move: bool = False,
+           nwb: bool = False, **opts) -> list:
     """dry_run: return the plans (each with its batch's 'confirm' code) and write nothing.
     Otherwise upload, but only with the confirm code of the plan the person agreed to."""
     regs = load_registries(repo)
@@ -801,6 +940,16 @@ def ingest(files: list, session_path: Path, dest_spec: str, by: str = None, repo
     dest = open_dest(dest_spec) if dest_spec else None
     if not dry_run and dest is None:
         raise GchipError("--dest: where the data goes (a mounted folder or an rclone remote:path)")
+    if move and nwb:
+        raise GchipError("--nwb writes a new file; it cannot be combined with --move (the staged "
+                         "original stays until a person decides to delete it)")
+    if move and not isinstance(dest, LocalDest):
+        raise GchipError("--move works only for a mounted destination folder")
+    if move:
+        outside = [f for f in files if not dest.staged(Path(f))]
+        if outside:
+            raise GchipError("--move is only for copies already staged on the destination "
+                             f"(outside raw/); not: {', '.join(Path(f).name for f in outside)}")
     srcs = [Path(f) for f in files]
     if len(srcs) > 1 and (opts.get("start") or opts.get("run")):
         raise GchipError("--start and --run apply to one file at a time (use --for FILE start=...)")
@@ -811,14 +960,17 @@ def ingest(files: list, session_path: Path, dest_spec: str, by: str = None, repo
     def run_opts(s):
         o, pf = dict(opts), per_file.get(s.name, {})
         if "stim_pattern" in pf:
-            o["nostim"] = False
+            o["nostim"] = o["stim_unk"] = False
         if pf.get("nostim"):
-            o["stim_pattern"] = None
+            o["stim_pattern"], o["stim_unk"] = None, False
+        if pf.get("stim_unk"):
+            o["stim_pattern"], o["nostim"] = None, False
         o.update(pf)
         return o
-    items = [(s, run_opts(s)) for s in srcs]
+    items = [(s, dict(run_opts(s), nwb=nwb)) for s in srcs]
     plans = make_plans(items, session, session_path, regs, dest, repo)
-    code = confirm_code(plans, session, dest.label if dest else None)
+    code = confirm_code(plans, session, (dest.label + (" [move]" if move else "") + (" [nwb]" if nwb else ""))
+                        if dest else None)
     for p in plans:
         p["confirm"] = code
     if dry_run:
@@ -834,7 +986,116 @@ def ingest(files: list, session_path: Path, dest_spec: str, by: str = None, repo
         if p["new_pattern"]:
             np = p["new_pattern"]
             register_pattern(repo, regs, np["path"], np["description"], dry_run=False)
-    return [ingest_one(p, session, dest, repo, by) for p in plans]
+    return [ingest_one(p, session, dest, repo, by, move=move, nwb=nwb, regs=regs,
+                       resume=bool(opts.get("resume"))) for p in plans]
+
+def rewrite_catalog_row(repo: Path, old_name: str, new_row: dict) -> None:
+    """Replace one catalog row (written to a temporary file, then renamed over the catalog)."""
+    path = repo / "catalog" / "catalog.csv"
+    rows = catalog_rows(repo)
+    if sum(r["name"] == old_name for r in rows) != 1:
+        raise GchipError(f"{old_name} is not in the catalog exactly once; tell a person")
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=CATALOG_FIELDS, lineterminator="\n")
+        w.writeheader()
+        w.writerows(new_row if r["name"] == old_name else r for r in rows)
+    os.replace(tmp, path)
+
+
+def to_nwb(paths: list, dest_spec: str, by: str = None, repo: Path = REPO, dry_run: bool = False,
+           confirm: str = None, resume: bool = False) -> list:
+    """Replace originals already in raw/ with lossless NWB copies (a person said yes).
+    Per file: convert, rebuild the original from the NWB byte for byte (its SHA-256 must equal
+    the catalog's), copy the NWB into the session folder, move the original out of raw/ to where
+    it was staged (meta staged_at) or to incoming/<upload date>_raw_originals/, then update the
+    .meta.json and the catalog row. Nothing is deleted or overwritten."""
+    dest = open_dest(dest_spec) if dest_spec else None
+    if not isinstance(dest, LocalDest):
+        raise GchipError("to-nwb works only for a mounted destination folder")
+    regs = load_registries(repo)
+    rows = {r["path"]: r for r in catalog_rows(repo)}
+    plans = []
+    for given in paths:
+        g = Path(given)
+        rel = os.path.relpath(g, dest.root) if g.is_absolute() else str(given).strip("/")
+        row = rows.get(rel)
+        if row is None:
+            raise GchipError(f"{rel} is not in catalog/catalog.csv")
+        if row["ext"] not in (".rec", ".dat"):
+            raise GchipError(f"{rel}: only Trodes .rec and Lab Tools .dat are converted")
+        rel_dir, fname = rel.rsplit("/", 1)
+        stem = fname[: -len(row["ext"])]
+        meta = json.loads(dest.read_text(f"{rel_dir}/{stem}.meta.json") or "null")
+        sess_text = dest.read_text(f"{rel_dir}/{SESSION_FILE}")
+        if not meta or sess_text is None:
+            raise GchipError(f"{rel}: .meta.json or {SESSION_FILE} missing; run check first")
+        session = json.loads(sess_text)
+        errs = validate_session(session, regs)
+        if errs:
+            raise GchipError("\n".join(errs))
+        stash = meta.get("staged_at") or f"incoming/{row['uploaded_at'][:10]}_raw_originals/{row['original_name']}"
+        if not stash.startswith("incoming/") or ".." in stash.split("/"):
+            raise GchipError(f"{rel}: original would go to {stash}, outside incoming/; tell a person")
+        raw_abs, stash_abs = dest.root / rel, dest.root / stash
+        if raw_abs.exists() and stash_abs.exists():
+            raise GchipError(f"{stash} already exists; nothing overwritten, tell a person")
+        if not raw_abs.exists() and not (resume and stash_abs.exists()):
+            raise GchipError(f"{rel} is not on the destination")
+        name = stem + ".nwb"
+        if name in dest.list(rel_dir) and not resume:
+            raise GchipError(f"{rel_dir}/{name} already exists; nothing overwritten (--resume?)")
+        plans.append({"rel": rel, "rel_dir": rel_dir, "name": name, "stem": stem,
+                      "session": rel_dir.rsplit("/", 1)[1], "session_obj": session, "row": row,
+                      "meta": meta, "stash": stash})
+    code = hashlib.sha256(json.dumps([[p["rel"], p["row"]["sha256"], p["name"], p["stash"]]
+                                      for p in plans] + [dest.label]).encode()).hexdigest()[:6]
+    for p in plans:
+        p["confirm"] = code
+    if dry_run:
+        return plans
+    if not confirm or confirm.strip().lower() != code:
+        raise GchipError(f"run `gchip.py to-nwb` without --confirm, show the list to the person, and "
+                         f"pass --confirm <code> only after they say yes (the code is now {code})")
+    by = (by or "").strip() or config_value("by", None) or "unk"
+    done = []
+    for p in plans:
+        row, rel_dir = p["row"], p["rel_dir"]
+        raw_abs, stash_abs = dest.root / p["rel"], dest.root / p["stash"]
+        src = raw_abs if raw_abs.exists() else stash_abs
+        tmp_nwb, info = nwb_convert(src, p, p["session_obj"], regs, repo, resume, row["original_name"])
+        if info["sha256"] != row["sha256"] or info["size"] != int(row["bytes"]):
+            raise GchipError(f"{p['rel']} does not match its catalog SHA-256; nothing changed, tell a person")
+        sha, size = sha256_file(tmp_nwb), tmp_nwb.stat().st_size
+        if dest.put_file(tmp_nwb, f"{rel_dir}/{p['name']}", adopt=resume) != sha:
+            raise GchipError(f"{p['name']}: copy on the destination differs; the original was not moved")
+        if raw_abs.exists():
+            stash_abs.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(raw_abs, stash_abs)
+            if stash_abs.stat().st_size != int(row["bytes"]):
+                raise GchipError(f"{p['stash']}: size changed during the move; tell a person")
+        now = dt.datetime.now().replace(microsecond=0).isoformat()
+        meta = dict(p["meta"], name=p["name"], bytes=size, sha256=sha, sha1=None, format="nwb",
+                    tool_version=TOOL_VERSION, converted_at=now, converted_by=by)
+        meta["original"] = {"name": row["original_name"], "bytes": info["size"], "sha1": info["sha1"],
+                            "sha256": info["sha256"], "staged_at": p["stash"],
+                            "rebuilt_from_nwb": "byte for byte, SHA-1 and SHA-256 equal",
+                            "was_in_raw_as": p["rel"],
+                            "raw_upload": {k: p["meta"].get(k) for k in
+                                           ("uploaded_at", "uploaded_by", "tool_version", "sha1")}}
+        meta_rel = f"{rel_dir}/{p['stem']}.meta.json"
+        new_rel = meta_rel + ".new"
+        if (dest.root / new_rel).exists():
+            (dest.root / new_rel).unlink()
+        dest.put_text(json.dumps(meta, indent=2) + "\n", new_rel)
+        os.replace(dest.root / new_rel, dest.root / meta_rel)
+        new_row = dict(row, name=p["name"], ext=".nwb", bytes=size, sha256=sha,
+                       path=f"{rel_dir}/{p['name']}", uploaded_at=now, uploaded_by=by,
+                       tool_version=TOOL_VERSION)
+        rewrite_catalog_row(repo, row["name"], new_row)
+        tmp_nwb.unlink()
+        done.append(dict(new_row, moved_original_to=p["stash"], original_sha1=info["sha1"]))
+    return done
 
 
 def parse_for(pairs) -> dict:
@@ -847,6 +1108,10 @@ def parse_for(pairs) -> dict:
             o["nostim"] = True
         elif key == "stim" and val:
             o["stim_pattern"] = val
+        elif key == "stim-unk" and not val:
+            o["stim_unk"] = True
+        elif key == "sys" and val:
+            o["system"] = val
         elif key == "desc" and val:
             o["stim_desc"] = val
         elif key == "exp" and val:
@@ -856,8 +1121,8 @@ def parse_for(pairs) -> dict:
         elif key == "run" and val.isdigit():
             o["run"] = int(val)
         else:
-            raise GchipError(f"--for {fname} {setting}: use nostim, stim=PATTERN.csv, desc=TEXT, "
-                             "exp=a+b, start=YYYYMMDD-HHMMSS or run=N")
+            raise GchipError(f"--for {fname} {setting}: use nostim, stim=PATTERN.csv, stim-unk, "
+                             "desc=TEXT, exp=a+b, sys=SYSTEM, start=YYYYMMDD-HHMMSS or run=N")
     return out
 
 
@@ -1222,7 +1487,7 @@ def check(repo: Path = REPO, dest_spec: str = None) -> list:
                 errors.append(f"{where}: column {k} does not match the name")
         if row["experiments"] != "+".join(f["experiments"]) or int(row["run"]) != f["run"]:
             errors.append(f"{where}: experiments or run does not match the name")
-        if row["ext"] not in RAW_EXTS:
+        if row["ext"] not in NAME_EXTS:
             errors.append(f"{where}: only recordings go in the catalog, not sidecars")
         if row["name"] in names:
             errors.append(f"{where}: {row['name']} listed twice")
@@ -1254,7 +1519,7 @@ def check_dest(dest, regs: dict, rows: list) -> list:
             continue
         errs = validate_name(name, regs)
         errors += [f"{rel}: {e}" for e in errs]
-        if not errs and parse_name(name)["ext"] in RAW_EXTS:
+        if not errs and parse_name(name)["ext"] in NAME_EXTS:
             present.add(rel)
             if m and (parse_name(name)["animal"], parse_name(name)["device"]) != (m["animal"], m["device"]):
                 errors.append(f"{rel}: animal or device differs from its session folder")
@@ -1263,7 +1528,7 @@ def check_dest(dest, regs: dict, rows: list) -> list:
             errors.append(f"{d}: {SESSION_FILE} is missing")
         for n in files:
             m = NAME_RE.match(n)
-            if m and m["ext"] in RAW_EXTS and f"{n[: -len(m['ext'])]}.meta.json" not in files:
+            if m and m["ext"] in NAME_EXTS and f"{n[: -len(m['ext'])]}.meta.json" not in files:
                 errors.append(f"{d}/{n}: .meta.json is missing")
     listed = {r["path"] for r in rows}
     for rel in sorted(present - listed):
@@ -1289,6 +1554,8 @@ def main(argv=None) -> int:
         p.add_argument("--stim-pattern", help="pattern CSV that was sent (every run, unless --for)")
         p.add_argument("--stim-desc", help="one-line description when the pattern is new")
         p.add_argument("--nostim", action="store_true", help="no stimulation (every run, unless --for)")
+        p.add_argument("--stim-unk", action="store_true",
+                       help="old recordings only: stimulation was never written down (a person confirms)")
 
     def add_common(p):
         p.add_argument("files", nargs="+", help="recording files as written by Trodes or Lab Tools")
@@ -1297,8 +1564,17 @@ def main(argv=None) -> int:
         add_stim(p)
         p.add_argument("--exp", help="experiment codes for every run, joined with + (overrides the session)")
         p.add_argument("--for", dest="per_file", nargs=2, action="append", metavar=("FILE", "SETTING"),
-                       help="one run differs: nostim | stim=P.csv | desc=TEXT | exp=a+b | "
-                            "start=YYYYMMDD-HHMMSS | run=N (repeatable)")
+                       help="one run differs: nostim | stim=P.csv | stim-unk | desc=TEXT | exp=a+b | "
+                            "sys=SYSTEM | start=YYYYMMDD-HHMMSS | run=N (repeatable)")
+        p.add_argument("--move", action="store_true",
+                       help="the files are copies already staged on the destination (e.g. incoming/): "
+                            "rename them into raw/ instead of copying")
+        p.add_argument("--resume", action="store_true",
+                       help="finish an upload that stopped half way: a file in the session folder that "
+                            "is not in the catalog is kept only if byte-identical; nothing overwritten")
+        p.add_argument("--nwb", action="store_true",
+                       help="store a lossless NWB copy (.nwb) instead of the original; the original "
+                            "must be rebuildable from it byte for byte or nothing is uploaded")
         p.add_argument("--start", help="start time YYYYMMDD-HHMMSS, one file, only when the file lacks it")
         p.add_argument("--run", type=int, help="run number, one file, only when a person says so")
 
@@ -1326,6 +1602,13 @@ def main(argv=None) -> int:
     add_common(p_in)
     p_in.add_argument("--confirm", help="the code `name` printed, after the person said yes")
     p_in.add_argument("--by", help="initials of the person responsible (default: first in people)")
+    p_tn = sub.add_parser("to-nwb", help="replace originals already in raw/ with lossless NWB "
+                          "(a person said yes); the original moves to incoming/, nothing is deleted")
+    p_tn.add_argument("paths", nargs="+", help="raw/... paths as listed in the catalog")
+    p_tn.add_argument("--dest", help="mounted destination folder (default: config.local.json)")
+    p_tn.add_argument("--confirm", help="the code a run without --confirm printed, after the person said yes")
+    p_tn.add_argument("--resume", action="store_true", help="finish a conversion that stopped half way")
+    p_tn.add_argument("--by", help="initials of the person responsible")
     p_ck = sub.add_parser("check", help="check registries and catalog (and the destination tree)")
     p_ck.add_argument("--dest", help="also check this destination tree")
     p_ad = sub.add_parser("add", help="add an animal, device, experiment, system or step a person named")
@@ -1352,6 +1635,17 @@ def main(argv=None) -> int:
                 print("ERROR", e)
             print(f"{len(errors)} problem(s)")
             return 1 if errors else 0
+        elif a.cmd == "to-nwb":
+            dest = config_value("dest", a.dest)
+            if not a.confirm:
+                plans = to_nwb(a.paths, dest, dry_run=True, resume=a.resume)
+                for p in plans:
+                    print(f"{p['rel']}\n  -> {p['rel_dir']}/{p['name']}\n  original -> {p['stash']}")
+                print(f"confirm code: {plans[0]['confirm'] if plans else ''}")
+            else:
+                for r in to_nwb(a.paths, dest, config_value("by", a.by), confirm=a.confirm, resume=a.resume):
+                    print(f"stored {r['path']} ({size_text(int(r['bytes']))}); original rebuilt, SHA-1 "
+                          f"{r['original_sha1']}; original moved to {r['moved_original_to']}")
         elif a.cmd == "install-skill":
             print(f"installed {install_skill()}; Claude now runs the upload interview when asked to upload")
         elif a.cmd == "upload":
@@ -1367,7 +1661,7 @@ def main(argv=None) -> int:
             s = build_session(a.files, regs, a.people.split(","), a.animal, a.device, a.system,
                               a.experiments.split("+"), a.reference, a.software,
                               stim_pattern=a.stim_pattern, stim_desc=a.stim_desc, nostim=a.nostim,
-                              firmware=a.firmware, notes=a.notes)
+                              firmware=a.firmware, notes=a.notes, stim_unk=a.stim_unk)
             path = write_session(s, Path(a.out) if a.out else default_session_path(a.files, s), a.replace)
             print(f"session file: {path}")
         elif a.cmd == "add":
@@ -1381,16 +1675,21 @@ def main(argv=None) -> int:
             print(f"added to registry/{ADDABLE[a.kind]}.csv: {row}")
         else:
             opts = {"stim_pattern": a.stim_pattern, "stim_desc": a.stim_desc, "nostim": a.nostim,
-                    "experiments": a.exp.split("+") if a.exp else None, "start": a.start, "run": a.run}
+                    "stim_unk": a.stim_unk,
+                    "experiments": a.exp.split("+") if a.exp else None, "start": a.start, "run": a.run,
+                    "resume": a.resume}
             dest = config_value("dest", a.dest)
             per_file = parse_for(a.per_file)
             if a.cmd == "name":
-                plans = ingest(a.files, a.session, dest, dry_run=True, per_file=per_file, **opts)
-                print(format_plan(plans, load_session(Path(a.session)), dest,
+                plans = ingest(a.files, a.session, dest, dry_run=True, per_file=per_file,
+                               move=a.move, nwb=a.nwb, **opts)
+                print(format_plan(plans, load_session(Path(a.session)),
+                                  (dest + "  (move from staging)") if a.move else
+                                  (dest + "  (as lossless NWB)") if a.nwb else dest,
                                   plans[0]["confirm"] if plans else ""))
             else:
                 rows = ingest(a.files, a.session, dest, config_value("by", a.by), confirm=a.confirm,
-                              per_file=per_file, **opts)
+                              per_file=per_file, move=a.move, nwb=a.nwb, **opts)
                 for r in rows:
                     print(f"uploaded {r['original_name']} -> {r['path']}  sha256 {r['sha256']}")
                 print("Next: gchip.py check --dest ..., then commit and push catalog/ registry/ stim_patterns/")
