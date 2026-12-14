@@ -43,12 +43,14 @@ An original already in `raw/` becomes NWB with `gchip.py to-nwb <raw path>` (sho
 
 ## Recording branch: spikes
 
+The sorting and curation steps are planned in [analysis/README.md](analysis/README.md): pipeline V1, a proposal of 14 Dec 2026 with its graph and accuracy test.
+
 | Step (`registry/steps.csv`) | What happens | Status |
 |---|---|---|
 | `filter` | Channel map; remove the shared signal per shank; band-pass with a linear-phase FIR (257 taps, as in Lab Tools). Never a forward-only IIR filter: it halves spike depth. | exists in Lab Tools, to be wired here |
 | `detect` | Threshold = k × noise per channel, lowest point within 0.5 ms. | exists in Lab Tools (`.spikes`), to be wired here |
-| `sort` | MountainSort 5 per shank. | exists in the lab's SpikeSorting copy, to be wired here |
-| `curate` | Firing rate, waveform shape, duplicate units. The channel map's physical layout is not yet proven on hardware: do not treat map neighbours as real neighbours. | to build |
+| `sort` | MountainSort 5 per shank: Xiaorong's `preprocessing/sorting/recording/MsSorting.py`, unchanged, with a fixed seed. 18 of 24 made-up neurons found in the [14 Dec accuracy test](analysis/accuracy_test_2026-12-14/README.md). | in `preprocessing/`, to be wired to the stored NWB |
+| `curate` | Merge split units (`x_contaminations`), label SUA / MUA / Noise by [the written rules](analysis/CURATION_RULES.md), AI check of unclear units, one-page sign-off by a person. The channel map's physical layout is not yet proven on hardware: do not treat map neighbours as real neighbours. | proposal ([pipeline V1](analysis/README.md)) |
 
 ## Stimulation branch: responses
 

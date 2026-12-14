@@ -6,6 +6,7 @@ How the lab records, names, uploads and processes G-chip recordings, written so 
 - **Names:** [NAMING.md](NAMING.md). Every recording is named by `tools/gchip.py`, never by hand.
 - **Uploading:** always through the upload interview (below).
 - **Steps:** [PIPELINE.md](PIPELINE.md), from planning a session to shared results.
+- **Sorting and curation:** [analysis/README.md](analysis/README.md), pipeline V1 (proposal) with its graph and accuracy test.
 
 ## Where things live
 
@@ -56,6 +57,8 @@ registry/*.csv            the only allowed animals, devices, experiments, system
 stim_patterns/            every stimulation pattern ever sent, named by its content hash
 catalog/catalog.csv       one row per uploaded recording
 templates/                a blank session.json
+preprocessing/            Xiaorong's conversion, bad-channel screen and sorting code
+analysis/                 sorting and curation pipeline V1 (proposal), curation rules, accuracy test
 ```
 
 This repository is public. Never commit recordings, results, server addresses, passwords or share links.

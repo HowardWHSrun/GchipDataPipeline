@@ -22,5 +22,9 @@ __pycache__/
 # Local answers and settings
 *.local.json
 
+# Accuracy-test outputs: results never go in this repo (AGENTS.md rule 9)
+analysis/*/results/
+analysis/*/figures/
+
 # Files from private sources (e.g. Weinan's GCv2 probe map): never commit
 local/
