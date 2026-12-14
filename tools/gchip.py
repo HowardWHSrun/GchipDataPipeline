@@ -35,7 +35,7 @@ import tempfile
 import time
 from pathlib import Path
 
-TOOL_VERSION = "1.4.0"
+TOOL_VERSION = "1.5.0"
 REPO = Path(__file__).resolve().parent.parent
 
 CODE = r"[a-z0-9]+(?:-[a-z0-9]+)*"
@@ -83,6 +83,15 @@ TS_IN_NAME = re.compile(r"(20\d{6})[_-]?(\d{6})")
 RAW_EXTS = (".rec", ".dat", ".pkt", ".bin", ".spikes")
 NAME_EXTS = RAW_EXTS + (".nwb",)  # --nwb: a lossless NWB copy is stored instead of the original
 SIDECAR_EXTS = (".meta.json", ".info.json", ".events.json", ".stim.csv", ".stdout.txt")
+# --shank-nwb: one NWB per shank, made from the recording (gaps filled), stored as <stem>.sh<N>.nwb
+SHANK_EXT_RE = re.compile(r"^\.sh(\d+)\.nwb$")
+FILES_DIR = ".files"  # <stem>.files/: files a person sent along (DIO, bad channels, ...), original names
+HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
+
+
+def is_data_ext(ext: str) -> bool:
+    """A file the catalog lists: a recording, a lossless NWB or one shank NWB."""
+    return ext in NAME_EXTS or bool(SHANK_EXT_RE.match(ext))
 SESSION_FILE = "session.json"
 SESSION_SCHEMA = "gchip-session-1"
 META_SCHEMA = "gchip-recording-1"
@@ -99,6 +108,9 @@ SYSTEM_LABELS = (("fpga board", "labtools-fpga"), ("spikegadgets", "labtools-sg"
 ADDABLE = {"animal": "animals", "device": "devices", "experiment": "experiments",
            "system": "systems", "step": "steps"}
 RESERVED_IDS = {"none", "unk", "nostim"}
+# Top-level folders of the destination that are never a person's upload folder
+SHARED_TOP = {"raw", "incoming", "derived"}
+UPLOAD_DIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
 def os_metadata(name: str) -> bool:
@@ -230,7 +242,7 @@ def validate_name(name: str, regs: dict) -> list:
         errors.append(f"{name}: stimulation pattern {f['stim']} is not in registry/stim_patterns.csv")
     if f["run"] < 1:
         errors.append(f"{name}: run numbers start at r01")
-    if f["ext"] not in NAME_EXTS + SIDECAR_EXTS:
+    if not is_data_ext(f["ext"]) and f["ext"] not in SIDECAR_EXTS:
         errors.append(f"{name}: extension {f['ext']} is not a recording or sidecar extension")
     return errors
 
@@ -322,6 +334,33 @@ def validate_session(s: dict, regs: dict) -> list:
 def session_folder(s: dict) -> str:
     who = s["animal"] if s["animal"] == s["device"] else f"{s['animal']}_{s['device']}"
     return f"{dt.date.fromisoformat(s['date']):%Y%m%d}_{who}"
+
+
+def upload_dir_name(name):
+    """config upload_dir: one folder directly under the destination that only this person writes to."""
+    if name is None or not str(name).strip():
+        return None
+    name = str(name).strip().strip("/\\")
+    if not UPLOAD_DIR_RE.match(name) or name.lower() in SHARED_TOP:
+        raise GchipError(f"upload_dir {name!r}: one folder name directly under the destination "
+                         "(letters, digits, _ . -), not raw, incoming or derived")
+    return name
+
+
+def session_dir(s: dict, upload_dir: str = None) -> str:
+    """Where a session goes on the destination: <upload_dir>/<animal>/<session>/ for a person's own
+    upload folder, else the shared raw/<YYYY>/<session>/ (NAMING.md, Folders)."""
+    if upload_dir:
+        return f"{upload_dir}/{s['animal']}/{session_folder(s)}"
+    return f"raw/{dt.date.fromisoformat(s['date']):%Y}/{session_folder(s)}"
+
+
+def upload_roots(rows: list, upload_dir: str = None) -> list:
+    """Every person's upload folder: the catalog's top folders other than raw/, plus this one's."""
+    roots = {r["path"].split("/", 1)[0] for r in rows if "/" in r.get("path", "")} - {"raw"}
+    if upload_dir:
+        roots.add(upload_dir)
+    return sorted(roots)
 
 
 def build_session(files: list, regs: dict, people: list, animal: str, device: str, system: str,
@@ -493,23 +532,27 @@ def detect(src: Path) -> dict:
 
 
 def find_recordings(paths: list, repo: Path = REPO) -> list:
-    """Recordings in the given files/folders (one level of sub-folders), oldest first."""
+    """Recordings in the given files/folders (up to two levels of sub-folders, not Trodes .DIO
+    exports), oldest first."""
     files = []
     for p in map(Path, paths):
         if p.is_file():
             files.append(p)
         elif p.is_dir():
             for q in sorted(p.rglob("*")):
+                rel = q.relative_to(p).parts
                 if (q.is_file() and q.suffix.lower() in RAW_EXTS and not q.name.startswith(".")
-                        and len(q.relative_to(p).parts) <= 2):
+                        and len(rel) <= 3 and not any(d.lower().endswith(".dio") for d in rel[:-1])):
                     files.append(q)
         else:
             raise GchipError(f"{p} not found")
-    done = {(r["original_name"], r["bytes"]): r["name"] for r in catalog_rows(repo)}
+    done = {}
+    for r in catalog_rows(repo):
+        done.setdefault((r["original_name"], r["start"]), r["path"])
     out = []
     for f in files:
         d = detect(f)
-        d["uploaded_as"] = done.get((f.name, str(d["bytes"])))
+        d["uploaded_as"] = done.get((f.name, d["start"].isoformat() if d["start"] else None))
         out.append(d)
     out.sort(key=lambda d: (d["start"] is None, d["start"] or dt.datetime.min, d["name"]))
     return out
@@ -558,6 +601,7 @@ class LocalDest:
     def __init__(self, root: str):
         self.root = Path(root)
         self.label = str(root)
+        self.protected = {"raw", "derived"}  # never a staging area; ingest adds the upload folders
 
     def list(self, rel: str) -> list:
         p = self.root / rel
@@ -592,7 +636,7 @@ class LocalDest:
 
     def staged(self, src: Path) -> bool:
         root, srcr = self.root.resolve(), Path(src).resolve()
-        return root in srcr.parents and not any(root / d in srcr.parents for d in ("raw", "derived"))
+        return root in srcr.parents and not any(root / d in srcr.parents for d in self.protected)
 
     def move_file(self, src: Path, rel: str, size: int) -> None:
         """--move: rename a copy already staged on this destination (outside raw/) into place.
@@ -600,7 +644,7 @@ class LocalDest:
         destination tree, so the original stays wherever it came from (Box, Drive, the rig)."""
         if not self.staged(src):
             raise GchipError(f"--move: {src} is not a staged copy on the destination "
-                             "(it must be under the destination, outside raw/ and derived/)")
+                             "(it must be under the destination, outside raw/, derived/ and upload folders)")
         srcr = Path(src).resolve()
         dest = self.root / rel
         if dest.exists():
@@ -701,14 +745,14 @@ def catalog_rows(repo: Path) -> list:
 def plan_one(src: Path, session: dict, session_path: Path, regs: dict, dest, repo: Path,
              stim_pattern=None, stim_desc=None, nostim=False, experiments=None,
              start=None, run=None, pending=(), system=None, stim_unk=False, nwb=False,
-             resume=False) -> dict:
+             resume=False, upload_dir=None, shank_nwbs=None, extras=None) -> dict:
     """Work out one recording's name. Writes nothing."""
     ext = src.suffix.lower()
     if ext not in RAW_EXTS:
         raise GchipError(f"{src.name}: {ext} is not a recording type ({', '.join(RAW_EXTS)})")
-    if nwb and ext not in (".rec", ".dat"):
-        raise GchipError(f"{src.name}: --nwb converts Trodes .rec and Lab Tools .dat only")
-    if nwb:
+    if (nwb or shank_nwbs) and ext not in (".rec", ".dat"):
+        raise GchipError(f"{src.name}: NWB uploads are for Trodes .rec and Lab Tools .dat only")
+    if nwb or shank_nwbs:
         ext = ".nwb"
     start_dt, how = find_start(src, start)
     sdate = dt.date.fromisoformat(session["date"])
@@ -755,18 +799,23 @@ def plan_one(src: Path, session: dict, session_path: Path, regs: dict, dest, rep
     if system not in regs["systems"]:
         raise GchipError(f"{src.name}: system {system!r} is not in registry/systems.csv")
     sess = session_folder(session)
-    rel_dir = f"raw/{sdate:%Y}/{sess}"
+    rel_dir = session_dir(session, upload_dir)
     existing = []
     listed = {r["name"] for r in catalog_rows(repo)} if resume else None
     for n in (dest.list(rel_dir) if dest else []):
         m = NAME_RE.match(n)
-        if m and m["ext"] in NAME_EXTS and (listed is None or n in listed):
+        if m and is_data_ext(m["ext"]) and (listed is None or n in listed):
             existing.append(parse_name(n))  # --resume: a file not in the catalog is an interrupted upload
     existing += list(pending)
     start_key = f"{start_dt:%Y%m%d-%H%M%S}"
     for e in existing:
         if e["start"] == start_key and e["system"] == system:
             raise GchipError(f"{src.name} is already uploaded (or listed twice) as {e['stem']}{e['ext']}")
+    for r in catalog_rows(repo):  # the same recording in any folder (raw/ or anyone's upload folder)
+        if (r["start"] == start_dt.isoformat() and r["device"] == session["device"]
+                and r["system"] == system):
+            raise GchipError(f"{src.name} is already uploaded as {r['path']} (same start, device "
+                             "and system)")
     if run is None:
         later = [e for e in existing if e["start"] > start_key]
         if later:
@@ -782,10 +831,54 @@ def plan_one(src: Path, session: dict, session_path: Path, regs: dict, dest, rep
         raise GchipError("\n".join(errs))
     stem = name[: -len(ext)]
     sidecars = {ext2: p for ext2, p in find_sidecars(src).items()}
+    shanks = [(k, p, f"{stem}.sh{k}.nwb") for k, p in shank_inputs(shank_nwbs)] if shank_nwbs else []
+    if shanks:
+        name, ext = shanks[0][2], f".sh{shanks[0][0]}.nwb"
     return {"src": src, "name": name, "stem": stem, "ext": ext, "rel_dir": rel_dir,
+            "shanks": shanks, "extras": extra_inputs(extras, src) if extras else [],
             "session": sess, "start": start_dt, "start_source": how, "stim": stim, "system": system,
             "experiments": exps, "run": int(run), "sidecars": sidecars,
             "new_pattern": new_pattern, "run_assumed": dest is None}
+
+
+def shank_inputs(paths: list) -> list:
+    """[(shank, path)] from files named ...sh<N>.nwb; every shank from sh0 up, none missing."""
+    found = {}
+    for p in map(Path, paths):
+        m = re.search(r"sh(\d+)\.nwb$", p.name, re.I)
+        if not m or not p.is_file():
+            raise GchipError(f"{p}: --shank-nwb takes NWB files whose names end in sh<N>.nwb")
+        k = int(m.group(1))
+        if k in found:
+            raise GchipError(f"two files for shank {k}: {found[k].name} and {p.name}")
+        with p.open("rb") as f:
+            if f.read(8) != HDF5_MAGIC:
+                raise GchipError(f"{p.name} is not an NWB (HDF5) file")
+        found[k] = p
+    if sorted(found) != list(range(len(found))):
+        raise GchipError(f"shank NWBs must be sh0 to sh{len(found) - 1} with none missing; got "
+                         + ", ".join(f"sh{k}" for k in sorted(found)))
+    return [(k, found[k]) for k in sorted(found)]
+
+
+def extra_inputs(paths: list, recording: Path) -> list:
+    """Files to send along with a recording (folders: every file in them). Original names kept."""
+    files = []
+    for p in map(Path, paths):
+        if p.is_dir():
+            files += [q for q in sorted(p.rglob("*")) if q.is_file() and not os_metadata(q.name)]
+        elif p.is_file():
+            files.append(p)
+        else:
+            raise GchipError(f"{p} not found")
+    names = {}
+    for q in files:
+        if q.resolve() == Path(recording).resolve() or q.suffix.lower() in (".rec", ".nwb"):
+            raise GchipError(f"{q.name}: a recording or NWB file is not an extra file")
+        if q.name in names:
+            raise GchipError(f"two extra files are both called {q.name}")
+        names[q.name] = q
+    return files
 
 
 def make_plans(items: list, session: dict, session_path: Path, regs: dict, dest, repo: Path) -> list:
@@ -808,7 +901,9 @@ def confirm_code(plans: list, session: dict, dest_label) -> str:
     """Six characters that change whenever anything in the shown plan changes."""
     payload = {"session": session, "dest": dest_label,
                "files": [[str(p["src"].resolve()), p["src"].stat().st_size, p["rel_dir"], p["name"],
-                          sorted(p["sidecars"]), (p["new_pattern"] or {}).get("description")]
+                          sorted(p["sidecars"]), (p["new_pattern"] or {}).get("description"),
+                          [[n, str(f.resolve()), f.stat().st_size] for _, f, n in p.get("shanks", [])],
+                          [[str(f.resolve()), f.stat().st_size] for f in p.get("extras", [])]]
                          for p in plans]}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:6]
 
@@ -822,9 +917,17 @@ def format_plan(plans: list, session: dict, dest_label, code: str) -> str:
              f"  software      {session['software']}", ""]
     for p in plans:
         side = ", ".join(p["sidecars"]) or "none"
-        lines += [f"  {p['src'].name}  ({size_text(p['src'].stat().st_size)}, start from "
-                  f"{p['start_source']}, sidecars: {side})",
-                  f"    -> {p['name']}"]
+        lines.append(f"  {p['src'].name}  ({size_text(p['src'].stat().st_size)}, start from "
+                     f"{p['start_source']}, sidecars: {side})")
+        if p.get("shanks"):
+            lines.append("    the recording itself stays here (its SHA-256 goes in the .meta.json); "
+                         "its shank NWBs (gaps filled) go up:")
+            lines += [f"    {f.name}  ({size_text(f.stat().st_size)})\n      -> {n}" for _, f, n in p["shanks"]]
+        else:
+            lines.append(f"    -> {p['name']}")
+        if p.get("extras"):
+            lines.append(f"    with {len(p['extras'])} file(s), names kept, in {p['stem']}{FILES_DIR}/:")
+            lines += [f"      {f.parent.name}/{f.name}  ({size_text(f.stat().st_size)})" for f in p["extras"]]
         if p["new_pattern"]:
             lines.append(f"       new stimulation pattern {p['new_pattern']['id']}: "
                          f"\"{p['new_pattern']['description']}\" (added to registry/stim_patterns.csv)")
@@ -877,11 +980,82 @@ def nwb_convert(src: Path, plan: dict, session: dict, regs: dict, repo: Path,
     return out, info
 
 
+def put_session(session: dict, dest, rel_dir: str) -> None:
+    sess_text = json.dumps(session, indent=2, sort_keys=True) + "\n"
+    on_dest = dest.read_text(f"{rel_dir}/{SESSION_FILE}")
+    if on_dest is None:
+        dest.put_text(sess_text, f"{rel_dir}/{SESSION_FILE}")
+    elif json.loads(on_dest) != session:
+        raise GchipError(f"{rel_dir}/{SESSION_FILE} on the destination differs from yours; "
+                         "a person must decide which is right")
+
+
+def put_extras(plan: dict, dest, resume: bool) -> list:
+    out = []
+    for q in plan.get("extras", []):
+        sha = sha256_file(q)
+        if dest.put_file(q, f"{plan['rel_dir']}/{plan['stem']}{FILES_DIR}/{q.name}", adopt=resume) != sha:
+            raise GchipError(f"{q.name}: copy does not match the original (SHA-256); tell a person")
+        out.append({"name": q.name, "folder": q.parent.name, "bytes": q.stat().st_size, "sha256": sha})
+    return out
+
+
+def ingest_shanks(plan: dict, session: dict, dest, repo: Path, by: str, resume: bool = False) -> list:
+    """Shank NWBs (gaps filled) in place of the recording: each copied and checked, then one
+    .meta.json for the recording and one catalog row per shank. The recording is only read."""
+    src, rel_dir, stem = plan["src"], plan["rel_dir"], plan["stem"]
+    rec_sha, rec_sha1 = file_hashes(src)
+    shas = {r["sha256"] for r in catalog_rows(repo)}
+    put_session(session, dest, rel_dir)
+    shanks = []
+    for k, f, name in plan["shanks"]:
+        sha = sha256_file(f)
+        if sha in shas:
+            raise GchipError(f"{f.name} is already uploaded (same content)")
+        if dest.put_file(f, f"{rel_dir}/{name}", adopt=resume) != sha:
+            raise GchipError(f"{name}: copy does not match the original (SHA-256); tell a person")
+        shanks.append({"shank": k, "name": name, "original_name": f.name, "bytes": f.stat().st_size,
+                       "sha256": sha})
+    for ext, f in plan["sidecars"].items():
+        dest.put_file(f, f"{rel_dir}/{stem}{ext}")
+    files = put_extras(plan, dest, resume)
+    now = dt.datetime.now().replace(microsecond=0)
+    meta = {
+        "schema": META_SCHEMA, "name": stem, "session": plan["session"],
+        "start": plan["start"].isoformat(), "start_source": plan["start_source"],
+        "animal": session["animal"], "device": session["device"], "system": plan["system"],
+        "stim": plan["stim"], "experiments": plan["experiments"], "run": plan["run"],
+        "format": "nwb-shanks",
+        "note": ("one NWB per shank made from the recording; gaps (lost packets) are filled, so the "
+                 "recording cannot be rebuilt from these files. Where the gaps were: the files in "
+                 f"{stem}{FILES_DIR}/ (conversion list, DIO)."),
+        "shanks": shanks,
+        "files": files,
+        "original": {"name": src.name, "bytes": src.stat().st_size, "sha256": rec_sha, "sha1": rec_sha1,
+                     "stored": "no: kept on the recording computer"},
+        "original_name": src.name,
+        "sidecars": sorted(f"{stem}{e}" for e in plan["sidecars"]),
+        "uploaded_at": now.isoformat(), "uploaded_by": by, "tool_version": TOOL_VERSION,
+    }
+    dest.put_text(json.dumps(meta, indent=2) + "\n", f"{rel_dir}/{stem}.meta.json")
+    rows = []
+    for sh in shanks:
+        row = {"name": sh["name"], "session": plan["session"], "start": plan["start"].isoformat(),
+               "animal": session["animal"], "device": session["device"], "stim": plan["stim"],
+               "experiments": "+".join(plan["experiments"]), "system": plan["system"],
+               "run": plan["run"], "ext": f".sh{sh['shank']}.nwb", "bytes": sh["bytes"],
+               "sha256": sh["sha256"], "original_name": src.name, "path": f"{rel_dir}/{sh['name']}",
+               "uploaded_at": meta["uploaded_at"], "uploaded_by": by, "tool_version": TOOL_VERSION}
+        append_csv(repo / "catalog" / "catalog.csv", CATALOG_FIELDS, row)
+        rows.append(row)
+    return rows
+
+
 def ingest_one(plan: dict, session: dict, dest, repo: Path, by: str, move: bool = False,
                nwb: bool = False, regs: dict = None, resume: bool = False) -> dict:
     src = plan["src"]
     rel_dir = plan["rel_dir"]
-    staged_at = (os.path.relpath(src.resolve(), dest.root.resolve())
+    staged_at = (Path(os.path.relpath(src.resolve(), dest.root.resolve())).as_posix()
                  if isinstance(dest, LocalDest) and dest.staged(src) else None)
     original = None
     if nwb:
@@ -899,13 +1073,7 @@ def ingest_one(plan: dict, session: dict, dest, repo: Path, by: str, move: bool 
         if row["sha256"] == dup:
             raise GchipError(f"{src.name} has the same content as {row['name']}, already uploaded")
 
-    sess_text = json.dumps(session, indent=2, sort_keys=True) + "\n"
-    on_dest = dest.read_text(f"{rel_dir}/{SESSION_FILE}")
-    if on_dest is None:
-        dest.put_text(sess_text, f"{rel_dir}/{SESSION_FILE}")
-    elif json.loads(on_dest) != session:
-        raise GchipError(f"{rel_dir}/{SESSION_FILE} on the destination differs from yours; "
-                         "a person must decide which is right")
+    put_session(session, dest, rel_dir)
 
     if nwb:
         got = dest.put_file(tmp_nwb, f"{rel_dir}/{plan['name']}", adopt=resume)
@@ -921,6 +1089,7 @@ def ingest_one(plan: dict, session: dict, dest, repo: Path, by: str, move: bool 
                          "the original was not touched, tell a person")
     for ext, p in plan["sidecars"].items():
         dest.put_file(p, f"{rel_dir}/{plan['stem']}{ext}")
+    files = put_extras(plan, dest, resume)
 
     now = dt.datetime.now().replace(microsecond=0)
     meta = {
@@ -943,6 +1112,7 @@ def ingest_one(plan: dict, session: dict, dest, repo: Path, by: str, move: bool 
         "format": "nwb" if nwb else src.suffix.lower().lstrip("."),
         "original": original,
         "sidecars": sorted(f"{plan['stem']}{e}" for e in plan["sidecars"]),
+        "files": files,
         "uploaded_at": now.isoformat(),
         "uploaded_by": by,
         "tool_version": TOOL_VERSION,
@@ -961,9 +1131,13 @@ def ingest_one(plan: dict, session: dict, dest, repo: Path, by: str, move: bool 
 
 def ingest(files: list, session_path: Path, dest_spec: str, by: str = None, repo: Path = REPO,
            dry_run: bool = False, confirm: str = None, per_file: dict = None, move: bool = False,
-           nwb: bool = False, **opts) -> list:
+           nwb: bool = False, upload_dir: str = None, shank_nwbs: list = None,
+           extras: list = None, **opts) -> list:
     """dry_run: return the plans (each with its batch's 'confirm' code) and write nothing.
-    Otherwise upload, but only with the confirm code of the plan the person agreed to."""
+    Otherwise upload, but only with the confirm code of the plan the person agreed to.
+    upload_dir: the person's own folder on the destination (<upload_dir>/<animal>/<session>/);
+    without it the session goes to the shared raw/<YYYY>/<session>/."""
+    upload_dir = upload_dir_name(upload_dir)
     regs = load_registries(repo)
     session_path = Path(session_path)
     session = load_session(session_path)
@@ -979,12 +1153,21 @@ def ingest(files: list, session_path: Path, dest_spec: str, by: str = None, repo
                          "original stays until a person decides to delete it)")
     if move and not isinstance(dest, LocalDest):
         raise GchipError("--move works only for a mounted destination folder")
+    if isinstance(dest, LocalDest):
+        dest.protected |= set(upload_roots(catalog_rows(repo), upload_dir))
     if move:
         outside = [f for f in files if not dest.staged(Path(f))]
         if outside:
             raise GchipError("--move is only for copies already staged on the destination "
-                             f"(outside raw/); not: {', '.join(Path(f).name for f in outside)}")
+                             f"(outside raw/ and upload folders); not: {', '.join(Path(f).name for f in outside)}")
     srcs = [Path(f) for f in files]
+    if (shank_nwbs or extras) and len(srcs) != 1:
+        raise GchipError("--shank-nwb and --extra go with one recording at a time")
+    if shank_nwbs and (nwb or move):
+        raise GchipError("--shank-nwb uploads the shank NWBs in place of the recording; "
+                         "not with --nwb or --move")
+    if extras and move:
+        raise GchipError("--extra cannot be combined with --move")
     if len(srcs) > 1 and (opts.get("start") or opts.get("run")):
         raise GchipError("--start and --run apply to one file at a time (use --for FILE start=...)")
     per_file = per_file or {}
@@ -1001,9 +1184,11 @@ def ingest(files: list, session_path: Path, dest_spec: str, by: str = None, repo
             o["stim_pattern"], o["nostim"] = None, False
         o.update(pf)
         return o
-    items = [(s, dict(run_opts(s), nwb=nwb)) for s in srcs]
+    items = [(s, dict(run_opts(s), nwb=nwb, upload_dir=upload_dir, shank_nwbs=shank_nwbs, extras=extras))
+             for s in srcs]
     plans = make_plans(items, session, session_path, regs, dest, repo)
-    code = confirm_code(plans, session, (dest.label + (" [move]" if move else "") + (" [nwb]" if nwb else ""))
+    code = confirm_code(plans, session, (dest.label + (" [move]" if move else "") + (" [nwb]" if nwb else "")
+                                         + (" [shank-nwb]" if shank_nwbs else ""))
                         if dest else None)
     for p in plans:
         p["confirm"] = code
@@ -1020,6 +1205,8 @@ def ingest(files: list, session_path: Path, dest_spec: str, by: str = None, repo
         if p["new_pattern"]:
             np = p["new_pattern"]
             register_pattern(repo, regs, np["path"], np["description"], dry_run=False)
+    if shank_nwbs:
+        return ingest_shanks(plans[0], session, dest, repo, by, resume=bool(opts.get("resume")))
     return [ingest_one(p, session, dest, repo, by, move=move, nwb=nwb, regs=regs,
                        resume=bool(opts.get("resume"))) for p in plans]
 
@@ -1052,7 +1239,7 @@ def to_nwb(paths: list, dest_spec: str, by: str = None, repo: Path = REPO, dry_r
     plans = []
     for given in paths:
         g = Path(given)
-        rel = os.path.relpath(g, dest.root) if g.is_absolute() else str(given).strip("/")
+        rel = Path(os.path.relpath(g, dest.root)).as_posix() if g.is_absolute() else str(given).strip("/")
         row = rows.get(rel)
         if row is None:
             raise GchipError(f"{rel} is not in catalog/catalog.csv")
@@ -1297,11 +1484,8 @@ def _pick_numbers(text: str, n: int) -> list:
     return sorted(picked)
 
 
-def upload_wizard(paths: list, repo: Path = REPO, dest_spec: str = None, inp=input, out=print,
-                  git: bool = True) -> list:
-    """The interview for people at a terminal: the same questions, then the list, then a yes."""
-    regs = load_registries(repo)
-
+def make_prompts(repo: Path, regs: dict, inp=input, out=print):
+    """ask, yes and choose for an interview at a terminal (upload or NWB conversion)."""
     def ask(prompt, default=None, allow_empty=False):
         while True:
             hint = f" [{default}]" if default else ""
@@ -1354,48 +1538,14 @@ def upload_wizard(paths: list, repo: Path = REPO, dest_spec: str = None, inp=inp
             if picked and (multi or len(picked) == 1):
                 return picked if multi else picked[0]
 
-    out("G-chip upload: a few questions, then the new names to check, then the upload.\n")
-    if git:
-        r = subprocess.run(["git", "pull", "--ff-only"], cwd=repo, capture_output=True, text=True)
-        if r.returncode:
-            out(f"git pull failed: {(r.stderr or r.stdout).strip()}\nThe catalog may be out of date; "
-                "fix this (or ask Howard) before uploading.")
-            return []
-    if not paths:
-        paths = [ask("Folder or files with the recordings")]
-    found = [f for f in find_recordings(paths, repo) if not f["uploaded_as"]]
-    if not found:
-        out("Nothing new to upload here.")
-        return []
-    days = sorted({f["start"].date() if f["start"] else dt.date.min for f in found})
-    if len(days) > 1:
-        out("Recordings by day (upload one session at a time):")
-        for i, d in enumerate(days, 1):
-            n = sum(1 for f in found if (f["start"].date() if f["start"] else dt.date.min) == d)
-            out(f"  {i}. {d if d != dt.date.min else 'no start time'}  ({n})")
-        while True:
-            try:
-                day = days[_pick_numbers(ask("Which day? number"), len(days))[0] - 1]
-                break
-            except ValueError:
-                out("  type one of the numbers")
-        found = [f for f in found if (f["start"].date() if f["start"] else dt.date.min) == day]
-    for i, f in enumerate(found, 1):
-        when = f"{f['start']:%H:%M:%S}" if f["start"] else "no start time"
-        out(f"  {i}. {when}  {f['name']}  {size_text(f['bytes'])}  system {f['system'] or '?'}")
-    if not yes(f"Upload all {len(found)} of these as one session?", True):
-        while True:
-            try:
-                found = [found[i - 1] for i in _pick_numbers(ask("Which numbers (e.g. 1,3-4)"),
-                                                             len(found))]
-                break
-            except ValueError:
-                out("  type numbers from the list")
-    if any(f["start"] is None for f in found):
-        out("A file has no start time in its name or notes. Ask who recorded it; upload it later "
-            "with gchip.py name/ingest --start.")
-        return []
-    files = [Path(f["file"]) for f in found]
+    return ask, yes, choose
+
+
+def session_interview(files: list, found: list, repo: Path, regs: dict, ask, yes, choose,
+                      out=print) -> dict:
+    """Ask the session questions about these recordings and write the session file next to
+    them. Returns {"session", "path", "per_file", "stim_pattern", "stim_desc", "nostim"},
+    or None when the person keeps an existing session file's other answers."""
     iv = interview(files, regs, config_value("by", None))
     q = {x["id"]: x for x in iv["questions"]}
     last = _read_json(repo / "last_answers.local.json")
@@ -1447,28 +1597,87 @@ def upload_wizard(paths: list, repo: Path = REPO, dest_spec: str = None, inp=inp
     spath = default_session_path(files, session)
     if spath.exists() and json.loads(spath.read_text(encoding="utf-8")) != session:
         if not yes(f"{spath.name} already has other answers. Replace it?"):
-            out("Stopped; nothing uploaded.")
-            return []
+            out("Stopped; the answers were not saved.")
+            return None
     write_session(session, spath, replace=True)
+    (repo / "last_answers.local.json").write_text(json.dumps(
+        {"people": people, "device": device, "reference": reference, "software": software},
+        indent=2), encoding="utf-8")
+    return {"session": session, "path": spath, "per_file": per_file, "stim_pattern": stim_pattern,
+            "stim_desc": stim_desc, "nostim": nostim, "people": people}
+
+
+def upload_wizard(paths: list, repo: Path = REPO, dest_spec: str = None, inp=input, out=print,
+                  git: bool = True, upload_dir: str = None) -> list:
+    """The interview for people at a terminal: the same questions, then the list, then a yes."""
+    regs = load_registries(repo)
+
+    ask, yes, choose = make_prompts(repo, regs, inp, out)
+
+    out("G-chip upload: a few questions, then the new names to check, then the upload.\n")
+    if git:
+        r = subprocess.run(["git", "pull", "--ff-only"], cwd=repo, capture_output=True, text=True)
+        if r.returncode:
+            out(f"git pull failed: {(r.stderr or r.stdout).strip()}\nThe catalog may be out of date; "
+                "fix this (or ask Howard) before uploading.")
+            return []
+    if not paths:
+        paths = [ask("Folder or files with the recordings")]
+    found = [f for f in find_recordings(paths, repo) if not f["uploaded_as"]]
+    if not found:
+        out("Nothing new to upload here.")
+        return []
+    days = sorted({f["start"].date() if f["start"] else dt.date.min for f in found})
+    if len(days) > 1:
+        out("Recordings by day (upload one session at a time):")
+        for i, d in enumerate(days, 1):
+            n = sum(1 for f in found if (f["start"].date() if f["start"] else dt.date.min) == d)
+            out(f"  {i}. {d if d != dt.date.min else 'no start time'}  ({n})")
+        while True:
+            try:
+                day = days[_pick_numbers(ask("Which day? number"), len(days))[0] - 1]
+                break
+            except ValueError:
+                out("  type one of the numbers")
+        found = [f for f in found if (f["start"].date() if f["start"] else dt.date.min) == day]
+    for i, f in enumerate(found, 1):
+        when = f"{f['start']:%H:%M:%S}" if f["start"] else "no start time"
+        out(f"  {i}. {when}  {f['name']}  {size_text(f['bytes'])}  system {f['system'] or '?'}")
+    if not yes(f"Upload all {len(found)} of these as one session?", True):
+        while True:
+            try:
+                found = [found[i - 1] for i in _pick_numbers(ask("Which numbers (e.g. 1,3-4)"),
+                                                             len(found))]
+                break
+            except ValueError:
+                out("  type numbers from the list")
+    if any(f["start"] is None for f in found):
+        out("A file has no start time in its name or notes. Ask who recorded it; upload it later "
+            "with gchip.py name/ingest --start.")
+        return []
+    files = [Path(f["file"]) for f in found]
+    a = session_interview(files, found, repo, regs, ask, yes, choose, out)
+    if a is None:
+        out("Stopped; nothing uploaded.")
+        return []
+    session, spath, per_file = a["session"], a["path"], a["per_file"]
+    stim_pattern, stim_desc, nostim, people = a["stim_pattern"], a["stim_desc"], a["nostim"], a["people"]
     dest_spec = dest_spec or config_value("dest", None) or ask("Where does it go (mounted server "
                                                                "folder or rclone remote:path)")
     opts = {"nostim": nostim and not stim_pattern, "stim_pattern": stim_pattern,
             "stim_desc": stim_desc}
     plans = ingest(files, spath, dest_spec, people[0], repo=repo, dry_run=True,
-                   per_file=per_file, **opts)
+                   per_file=per_file, upload_dir=upload_dir, **opts)
     out("\n" + format_plan(plans, session, dest_spec, plans[0]["confirm"]) + "\n")
     if not yes(f"Upload these {len(plans)} recording(s) with these names?"):
         out(f"Stopped; nothing uploaded. Your answers are saved in {spath}.")
         return []
     rows = ingest(files, spath, dest_spec, people[0], repo=repo, confirm=plans[0]["confirm"],
-                  per_file=per_file, **opts)
+                  per_file=per_file, upload_dir=upload_dir, **opts)
     for r in rows:
         out(f"uploaded {r['original_name']} -> {r['path']}  sha256 {r['sha256'][:12]}…")
-    problems = check(repo, dest_spec)
+    problems = check(repo, dest_spec, upload_dir)
     out(f"check: {len(problems)} problem(s)" + "".join(f"\n  {p}" for p in problems))
-    (repo / "last_answers.local.json").write_text(json.dumps(
-        {"people": people, "device": device, "reference": reference, "software": software},
-        indent=2), encoding="utf-8")
     msg = f"data: {session_folder(session)} r{rows[0]['run']:02d}-r{rows[-1]['run']:02d} ({people[0]})"
     if git and yes("Commit and push the catalog to GitHub now?", True):
         for cmd in (["git", "add", "catalog", "registry", "stim_patterns"],
@@ -1482,6 +1691,9 @@ def upload_wizard(paths: list, repo: Path = REPO, dest_spec: str = None, inp=inp
             out("Catalog pushed.")
     return rows
 
+
+UPLOAD_DIR_HELP = ("your own folder directly under --dest; sessions go to <it>/<animal>/<session>/ "
+                   "(default: config.local.json upload_dir; none: the shared raw/<YYYY>/<session>/)")
 
 SKILL_NOTE = "Installed by `gchip.py install-skill`."
 
@@ -1505,7 +1717,7 @@ def install_skill(target_root: Path = None, repo: Path = REPO) -> Path:
 
 # --------------------------------------------------------------------------- check
 
-def check(repo: Path = REPO, dest_spec: str = None) -> list:
+def check(repo: Path = REPO, dest_spec: str = None, upload_dir: str = None) -> list:
     regs = load_registries(repo)
     errors = check_registries(repo, regs)
     rows = catalog_rows(repo)
@@ -1522,7 +1734,7 @@ def check(repo: Path = REPO, dest_spec: str = None) -> list:
                 errors.append(f"{where}: column {k} does not match the name")
         if row["experiments"] != "+".join(f["experiments"]) or int(row["run"]) != f["run"]:
             errors.append(f"{where}: experiments or run does not match the name")
-        if row["ext"] not in NAME_EXTS:
+        if not is_data_ext(row["ext"]):
             errors.append(f"{where}: only recordings go in the catalog, not sidecars")
         if row["name"] in names:
             errors.append(f"{where}: {row['name']} listed twice")
@@ -1531,39 +1743,57 @@ def check(repo: Path = REPO, dest_spec: str = None) -> list:
         names.add(row["name"])
         shas.add(row["sha256"])
     if dest_spec:
-        errors += check_dest(open_dest(dest_spec), regs, rows)
+        errors += check_dest(open_dest(dest_spec), regs, rows, upload_dir_name(upload_dir))
     return errors
 
 
-def check_dest(dest, regs: dict, rows: list) -> list:
+def _check_session_file(rel: str, name: str, m, regs: dict, errors: list, present: set) -> None:
+    if name == SESSION_FILE:
+        return
+    errs = validate_name(name, regs)
+    errors += [f"{rel}: {e}" for e in errs]
+    if not errs and is_data_ext(parse_name(name)["ext"]):
+        present.add(rel)
+        if m and (parse_name(name)["animal"], parse_name(name)["device"]) != (m["animal"], m["device"]):
+            errors.append(f"{rel}: animal or device differs from its session folder")
+
+
+def check_dest(dest, regs: dict, rows: list, upload_dir: str = None) -> list:
+    """raw/<YYYY>/<session>/ and every upload folder <person's folder>/<animal>/<session>/."""
     errors = []
-    raw_files = dest.walk("raw")
     present = set()
     by_dir = {}
-    for rel in raw_files:
-        parts = rel.split("/")
-        if len(parts) != 4 or not re.match(r"^\d{4}$", parts[1]):
-            errors.append(f"{rel}: raw files go in raw/<YYYY>/<session>/")
-            continue
-        _, year, sess, name = parts
-        m = SESSION_RE.match(sess)
-        if not m or not m["date"].startswith(year):
-            errors.append(f"{rel}: session folder name does not follow NAMING.md")
-        by_dir.setdefault(f"raw/{year}/{sess}", set()).add(name)
-        if name == SESSION_FILE:
-            continue
-        errs = validate_name(name, regs)
-        errors += [f"{rel}: {e}" for e in errs]
-        if not errs and parse_name(name)["ext"] in NAME_EXTS:
-            present.add(rel)
-            if m and (parse_name(name)["animal"], parse_name(name)["device"]) != (m["animal"], m["device"]):
-                errors.append(f"{rel}: animal or device differs from its session folder")
+    files_dirs = set()
+    for top in ["raw"] + upload_roots(rows, upload_dir):
+        shared = top == "raw"
+        for rel in dest.walk(top):
+            parts = rel.split("/")
+            if len(parts) == 5 and parts[3].endswith(FILES_DIR):
+                files_dirs.add(("/".join(parts[:3]), parts[3][: -len(FILES_DIR)]))
+                continue
+            if len(parts) != 4 or (shared and not re.match(r"^\d{4}$", parts[1])):
+                errors.append(f"{rel}: raw files go in raw/<YYYY>/<session>/" if shared else
+                              f"{rel}: files go in {top}/<animal>/<session>/")
+                continue
+            _, level, sess, name = parts
+            m = SESSION_RE.match(sess)
+            if not m or (shared and not m["date"].startswith(level)):
+                errors.append(f"{rel}: session folder name does not follow NAMING.md")
+            elif not shared and m["animal"] != level:
+                errors.append(f"{rel}: session folder is not in its animal's folder ({m['animal']}/)")
+            by_dir.setdefault(f"{top}/{level}/{sess}", set()).add(name)
+            _check_session_file(rel, name, m, regs, errors, present)
+    for d, stem in sorted(files_dirs):
+        if not NAME_RE.match(stem + ".nwb"):
+            errors.append(f"{d}/{stem}{FILES_DIR}/: not named after a recording")
+        elif f"{stem}.meta.json" not in by_dir.get(d, set()):
+            errors.append(f"{d}/{stem}{FILES_DIR}/: {stem}.meta.json is missing")
     for d, files in by_dir.items():
         if SESSION_FILE not in files:
             errors.append(f"{d}: {SESSION_FILE} is missing")
         for n in files:
             m = NAME_RE.match(n)
-            if m and m["ext"] in NAME_EXTS and f"{n[: -len(m['ext'])]}.meta.json" not in files:
+            if m and is_data_ext(m["ext"]) and f"{n[: -len(m['ext'])]}.meta.json" not in files:
                 errors.append(f"{d}/{n}: .meta.json is missing")
     listed = {r["path"] for r in rows}
     for rel in sorted(present - listed):
@@ -1610,12 +1840,20 @@ def main(argv=None) -> int:
         p.add_argument("--nwb", action="store_true",
                        help="store a lossless NWB copy (.nwb) instead of the original; the original "
                             "must be rebuildable from it byte for byte or nothing is uploaded")
+        p.add_argument("--upload-dir", help=UPLOAD_DIR_HELP)
+        p.add_argument("--shank-nwb", nargs="+", metavar="NWB",
+                       help="upload these per-shank NWBs (...sh0.nwb, sh1, ...: every shank, gaps filled) "
+                            "in place of the recording, which stays here; one recording at a time")
+        p.add_argument("--extra", nargs="+", metavar="FILE_OR_FOLDER",
+                       help="files that go with the recording (DIO folder, bad channels, conversion "
+                            "list, experiment log), stored with their names in <name>.files/")
         p.add_argument("--start", help="start time YYYYMMDD-HHMMSS, one file, only when the file lacks it")
         p.add_argument("--run", type=int, help="run number, one file, only when a person says so")
 
     p_up = sub.add_parser("upload", help="for people: ask the questions, show the names, upload")
     p_up.add_argument("paths", nargs="*", help="folder or files with the recordings")
     p_up.add_argument("--dest", help="mounted folder or rclone remote:path (default: config.local.json)")
+    p_up.add_argument("--upload-dir", help=UPLOAD_DIR_HELP)
     p_fi = sub.add_parser("find", help="recordings in a folder, by day, with what the files say")
     p_fi.add_argument("paths", nargs="+")
     p_fi.add_argument("--json", action="store_true")
@@ -1646,6 +1884,7 @@ def main(argv=None) -> int:
     p_tn.add_argument("--by", help="initials of the person responsible")
     p_ck = sub.add_parser("check", help="check registries and catalog (and the destination tree)")
     p_ck.add_argument("--dest", help="also check this destination tree")
+    p_ck.add_argument("--upload-dir", help="also check this upload folder (default: config.local.json)")
     p_ad = sub.add_parser("add", help="add an animal, device, experiment, system or step a person named")
     p_ad.add_argument("kind", choices=sorted(ADDABLE))
     p_ad.add_argument("id")
@@ -1665,7 +1904,8 @@ def main(argv=None) -> int:
         elif a.cmd == "parse":
             print(dumps(parse_name(a.name)))
         elif a.cmd == "check":
-            errors = check(REPO, config_value("dest", a.dest) if a.dest else None)
+            errors = check(REPO, config_value("dest", a.dest) if a.dest else None,
+                           config_value("upload_dir", a.upload_dir))
             for e in errors:
                 print("ERROR", e)
             print(f"{len(errors)} problem(s)")
@@ -1684,7 +1924,7 @@ def main(argv=None) -> int:
         elif a.cmd == "install-skill":
             print(f"installed {install_skill()}; Claude now runs the upload interview when asked to upload")
         elif a.cmd == "upload":
-            upload_wizard(a.paths, REPO, a.dest)
+            upload_wizard(a.paths, REPO, a.dest, upload_dir=config_value("upload_dir", a.upload_dir))
         elif a.cmd == "find":
             found = find_recordings(a.paths)
             print(dumps(found) if a.json else format_found(found))
@@ -1712,19 +1952,20 @@ def main(argv=None) -> int:
             opts = {"stim_pattern": a.stim_pattern, "stim_desc": a.stim_desc, "nostim": a.nostim,
                     "stim_unk": a.stim_unk,
                     "experiments": a.exp.split("+") if a.exp else None, "start": a.start, "run": a.run,
-                    "resume": a.resume}
+                    "resume": a.resume, "shank_nwbs": a.shank_nwb, "extras": a.extra}
             dest = config_value("dest", a.dest)
+            updir = config_value("upload_dir", a.upload_dir)
             per_file = parse_for(a.per_file)
             if a.cmd == "name":
                 plans = ingest(a.files, a.session, dest, dry_run=True, per_file=per_file,
-                               move=a.move, nwb=a.nwb, **opts)
+                               move=a.move, nwb=a.nwb, upload_dir=updir, **opts)
                 print(format_plan(plans, load_session(Path(a.session)),
                                   (dest + "  (move from staging)") if a.move else
                                   (dest + "  (as lossless NWB)") if a.nwb else dest,
                                   plans[0]["confirm"] if plans else ""))
             else:
                 rows = ingest(a.files, a.session, dest, config_value("by", a.by), confirm=a.confirm,
-                              per_file=per_file, move=a.move, nwb=a.nwb, **opts)
+                              per_file=per_file, move=a.move, nwb=a.nwb, upload_dir=updir, **opts)
                 for r in rows:
                     print(f"uploaded {r['original_name']} -> {r['path']}  sha256 {r['sha256']}")
                 print("Next: gchip.py check --dest ..., then commit and push catalog/ registry/ stim_patterns/")

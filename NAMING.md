@@ -35,6 +35,10 @@ They share the recording's name up to the extension:
 | `<stem>.info.json` | Lab Tools | system, gain, mains pickup as Lab Tools saw them |
 | `<stem>.events.json` | Lab Tools FPGA stimulation | stimulation commands and times |
 | `<stem>.stdout.txt` | Lab Tools FPGA stream | the stream's own log |
+| `<stem>.sh<N>.nwb` | `rec2nwb_interp` (shank NWB upload) | shank N of the recording; lost packets are filled, so the original cannot be rebuilt from it. Every shank of the recording is uploaded, `sh0` up. In the catalog, one row per shank |
+| `<stem>.files/` | the person (`--extra`) | files that go with the recording, under their own names: the Trodes DIO export, `bad_channels.txt`, the conversion list (where gaps were filled), experiment logs (for example a drifting-grating log). Their names and SHA-256 are in `<stem>.meta.json` |
+
+**What a session holds: the recording, or all its shank NWBs.** For each recording, upload either the recording itself (`.rec`/`.dat`, or its lossless `.nwb` with `--nwb`), or every one of its shank NWBs (`--shank-nwb`) with the files that say where gaps were filled (`--extra`: DIO, bad channels, conversion list) and any experiment data. With shank NWBs the recording stays on the recording computer; its name, size and SHA-256 go in `<stem>.meta.json`. Other results (layer maps, ripple maps, sorting) stay local or go to `derived/`.
 
 The stimulation pattern itself is kept once, in this repository, as `stim_patterns/<pattern id>.csv`.
 
@@ -43,15 +47,21 @@ The stimulation pattern itself is kept once, in this repository, as `stim_patter
 ```text
 gchip_data/                                 on the lab server, never in this repository
   incoming/<YYYY-MM-DD>_<source>/           old data copied as received (Box, Drive), original names
-  raw/<YYYY>/<YYYYMMDD>_<animal>_<device>/  one folder per session: one animal (or bench set-up) and device on one day
-                                            (<YYYYMMDD>_<chip>/ when the chip ID stands in for the animal)
+  raw/<YYYY>/<YYYYMMDD>_<animal>_<device>/  Howard's uploads: one folder per session (one animal or bench
+                                            set-up and device on one day; <YYYYMMDD>_<chip>/ when the chip
+                                            ID stands in for the animal)
     session.json
     <recording files and their sidecars>
+  <person>_recording/<animal>/<YYYYMMDD>_<animal>_<device>/   everyone else: their own upload folder
+    session.json                                            (config.local.json "upload_dir"), then the
+    <recording files and their sidecars>                    animal (the chip ID when it stands in), then
+                                                            the session folder, named as in raw/
   derived/<YYYY>/<session>/<stem>/<step>_<commit>/
     params.json                             settings used for this step
     <outputs>
 ```
 
+- **Who writes where.** `raw/` and `incoming/` belong to Howard's server account; other accounts can read them but not write there. Everyone else uploads into their own folder directly under the data folder (for Xiaorong: `xiaorong_recording/`), set as `"upload_dir"` in `config.local.json` and created and owned by that person's account. `gchip.py` makes every folder inside it; the catalog's `path` column says where each recording is, and `gchip.py check` checks `raw/` and every upload folder named in the catalog. Upload folders follow the same rules as `raw/` below.
 - `raw/` is read-only after upload: nothing in it is renamed, edited or deleted. One exception so far: on 14 Dec 2026 every recording was renamed once to carry the chip ID in place of the missing animal ID. Each `meta.json` keeps the earlier name in `renamed_from`; the file contents did not change, and the identifiers stored inside each NWB file still carry the earlier name.
 - `derived/` holds everything computed from raw data. `<step>` comes from [`registry/steps.csv`](registry/steps.csv); `<commit>` is the first 7 characters of the analysis code's git commit, so every result says which code made it. A derived folder can always be deleted and rebuilt.
 

@@ -50,6 +50,17 @@ fix the cause by asking, never by inventing a value.
 
 ## 5. Show the names and get a yes
 
+Uploads go into the person's own folder, `upload_dir` in `config.local.json`
+(`<upload_dir>/<animal>/<session>/`); only Howard's account writes `raw/`, and only his
+config has no `upload_dir`. If someone else's has none, ask them for their folder's name before
+going on.
+
+Ask what goes up for each recording: the recording (`.rec`/`.dat`, or `--nwb` for a lossless NWB),
+or all its shank NWBs (`--shank-nwb <every ...sh<N>.nwb>`, one recording per command) plus
+`--extra` with the files that say where gaps were filled (the Trodes `.DIO` folder, bad channels,
+conversion list) and any experiment data. Ask the person which extra files; list what is in the
+folder, but never choose for them. Other results stay local.
+
 ```bash
 python3 tools/gchip.py name <files> --session <session file> --dest <dest> [--for FILE nostim|stim=P.csv|exp=a+b ...]
 ```

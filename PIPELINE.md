@@ -39,6 +39,16 @@ Old data from Box or Drive: copy it as received into `incoming/<date>_<source>/`
 
 An original already in `raw/` becomes NWB with `gchip.py to-nwb <raw path>` (shows the plan and a code; run again with `--confirm <code>` after a person says yes). It rebuilds the original from the NWB, checks it against the catalog's SHA-256, then moves the original back to `incoming/` (where it was staged, else `incoming/<date>_raw_originals/`). Nothing is deleted.
 
+Shank NWBs in place of the recording (one recording per command; the `.rec` stays on the recording computer, its SHA-256 goes in the `.meta.json`):
+
+```bash
+python3 tools/gchip.py name   REC --session S --shank-nwb ...sh0.nwb ...sh1.nwb ...sh2.nwb ...sh3.nwb \
+  --extra REC_FOLDER/X.DIO bad_channels.txt conversion_list.txt experiment_log.txt
+python3 tools/gchip.py ingest (the same) --confirm CODE
+```
+
+Where it lands: `--dest` is the shared data folder. Howard's uploads go to `raw/<YYYY>/<session>/`; everyone else sets `"upload_dir"` in `config.local.json` (their own folder under `--dest`, for example `xiaorong_recording`) and uploads go to `<upload_dir>/<animal>/<session>/`. `raw/` and `incoming/` are written only by Howard's account, so `--move` and `to-nwb` (which stash originals in `incoming/`) are his.
+
 `--dest` is a mounted folder (`/Volumes/…`, `Z:\…`) or any [rclone](https://rclone.org) remote (`remote:path`: SFTP to the lab server, Box, Google Drive). Put it in `config.local.json` to leave it out of commands. Data goes from the recording computer to the server directly; a second copy (Box or the server's backup) is made from the server.
 
 ## Recording branch: spikes

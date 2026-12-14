@@ -35,6 +35,30 @@ python preprocessing/bad_ch_screen/screen_bad_ch.py
 python preprocessing/sorting/recording/MsSorting.py      # reads MsSortingFiles.local.json
 ```
 
+### What a conversion writes into each shank NWB
+
+`rec2nwb_interp.py` starts with the upload interview's questions: who, animal, device, system,
+stimulation, experiments, reference wiring, software and notes. The answers are saved as
+`<recording folder>/<session>.session.json`, the same file `gchip.py` uploads with. If the file
+already exists, it is shown and kept if you say so. A script calling `process_folder` uses
+`config["session_file"]` or that file; with neither, and nobody at the terminal, it warns and
+writes the NWB without session metadata.
+
+Each `…sh<N>.nwb` then carries:
+
+- **Identity:** identifier `<pipeline name>.sh<N>` (the name the upload will give the recording),
+  `session_id`, the people, device, reference, experiments and their meanings, and keywords.
+- **Provenance:** `source_script` with the converter's git commit, plus `notes` (JSON) with the
+  µV/count and rate and where each came from, the interpolation method, the bad channels left
+  out, and the session answers.
+- **Filled samples:** `conversion_list.txt` lists every PCHIP-filled gap in NWB sample numbers.
+  The same list, read back from that file, is the NWB's `invalid_times` table (tag `interpolated`;
+  columns `start_sample`, `n_samples`, `source_file`, `trodes_timestamp_before`).
+- **Trodes time:** `processing/trodes_time/source_files` gives each recording's first NWB sample
+  and the Trodes timestamp of that sample. Gaps are filled, so one NWB sample is one timestamp
+  tick: `timestamp = first_trodes_timestamp + (sample - nwb_start_sample)`. DIO times map to NWB
+  samples the same way, so the per-packet timestamps are not stored.
+
 For sorting, copy `sorting/recording/MsSortingFiles.example.json` to `MsSortingFiles.local.json`
 next to it and fill in the paths. `sortout` can be left empty there and set once in
 `config.local.json`.

@@ -70,6 +70,7 @@ from rec2nwb.utils.nwb_helpers import (
     make_nwbfile, add_electrodes_to_nwb, make_electrical_series,
     append_chunk_to_nwb, nwb_direct_writer,
 )
+from rec2nwb.utils import session_meta
 
 HOUSTON_TZ = ZoneInfo("America/Chicago")
 
@@ -435,9 +436,9 @@ class SpikeGadgetsRecToNWB:
               f"| Mode: {'Chunked' if use_chunked else 'Direct'}")
 
         # --- Build NWB shell ---
-        nwbfile = make_nwbfile(session_start_time, metadata)
+        nwbfile = make_nwbfile(session_start_time, metadata, shank=ishank)
         electrode_table_region = add_electrodes_to_nwb(
-            nwbfile, electrode_df, ishank, electrode_location)
+            nwbfile, electrode_df, ishank, electrode_location, metadata)
 
         # --- Write data ---
         print("Adding electrical data...")
@@ -450,7 +451,8 @@ class SpikeGadgetsRecToNWB:
             first_chunk = next(chunk_gen)
             nwbfile.add_acquisition(
                 make_electrical_series(first_chunk, electrode_table_region,
-                                       sampling_freq, conversion, offset, chunked=True))
+                                       sampling_freq, conversion, offset, chunked=True,
+                                       description=metadata.get("series_description")))
             with NWBHDF5IO(nwb_path, "w") as io:
                 io.write(nwbfile)
             del first_chunk
@@ -461,7 +463,8 @@ class SpikeGadgetsRecToNWB:
             trace = self._read_chunk(recording, good_channel_ids)
             nwbfile.add_acquisition(
                 make_electrical_series(trace, electrode_table_region,
-                                       sampling_freq, conversion, offset, chunked=False))
+                                       sampling_freq, conversion, offset, chunked=False,
+                                       description=metadata.get("series_description")))
             print("Writing NWB file...")
             with NWBHDF5IO(nwb_path, "w") as io:
                 io.write(nwbfile)
@@ -555,13 +558,14 @@ class SpikeGadgetsRecToNWB:
             print(f"\nWriting initial NWB for all shanks (file {file_index}/{len(data_files)})...")
             for ish in shanks:
                 setup = shank_setups[ish]
-                nwbfile = make_nwbfile(session_start_time, metadata)
+                nwbfile = make_nwbfile(session_start_time, metadata, shank=ish)
                 electrode_table_region = add_electrodes_to_nwb(
-                    nwbfile, setup['electrode_df'], ish, electrode_location)
+                    nwbfile, setup['electrode_df'], ish, electrode_location, metadata)
                 nwbfile.add_acquisition(
                     make_electrical_series(chunk_all[:, setup['col_indices']],
                                            electrode_table_region,
-                                           sampling_freq, conversion, offset, chunked=True))
+                                           sampling_freq, conversion, offset, chunked=True,
+                                           description=metadata.get("series_description")))
                 print(f"  Writing shank {ish} NWB...")
                 with NWBHDF5IO(setup['nwb_path'], "w") as io:
                     io.write(nwbfile)
@@ -639,6 +643,9 @@ def process_folder(config: dict) -> None:
         animal_id              : str
         device_type            : str
         shanks                 : list[int]
+        session_file           : str | None  (the session answers; default: a *.session.json
+                                 next to the recordings, else the questions are asked when
+                                 someone is at the terminal)
     """
     chunk_duration = config.get('chunk_duration')
     parallel_shank = config.get('parallel_shank', False)
@@ -657,6 +664,17 @@ def process_folder(config: dict) -> None:
     data_files = converter.get_data_files(data_folder)
     first_file = data_files[0]
     session_description = converter.get_session_description(data_folder)
+
+    # --- Session answers (the upload interview's questions) ---
+    session_file = config.get('session_file') or session_meta.find_session_file(data_files)
+    if session_file is None and sys.stdin.isatty() and not config.get('interview_asked'):
+        session_file = session_meta.interview(data_files)
+    if session_file is None:
+        print("WARNING: no session answers (*.session.json); the NWB gets no session metadata. "
+              "Run rec2nwb_interp.py at a terminal, or `gchip.py session`, to add them.")
+    stem = session_meta.pipeline_stem(first_file, Path(session_file)) if session_file else None
+    if stem:
+        print(f"Pipeline name: {stem}  (NWB identifiers {stem}.sh<N>)")
 
     print(f"\n{'='*60}")
     print(f"Conversion order ({len(data_files)} file(s)):")
@@ -682,7 +700,7 @@ def process_folder(config: dict) -> None:
     _folder_cum = {}        # rec_folder -> cumulative frames seen so far in that folder
     _folder_missing = {}    # rec_folder -> cumulative dropped samples seen so far
 
-    file_gaps = []
+    file_gaps, file_gap_ts = [], []
     for f, nf in zip(data_files, part_frame_counts):
         rec_folder = f.parent
 
@@ -702,7 +720,7 @@ def process_folder(config: dict) -> None:
         cum_offset = _folder_cum[rec_folder]
 
         txt_path = f.parent / (f.name + '.txt')
-        gaps = []
+        gaps, gaps_ts = [], []
         if first_timestamp is not None:
             # _iter_chunks_with_gaps indexes the RAW recording, where a dropped
             # sample is simply absent: the index advances once per recorded
@@ -716,9 +734,11 @@ def process_folder(config: dict) -> None:
                 idx = t - first_timestamp - cum_offset - cum_missing
                 if 0 <= idx < nf:
                     gaps.append((idx, n))
+                    gaps_ts.append(t)
                 cum_missing += n
             _folder_missing[rec_folder] = cum_missing
         file_gaps.append(gaps)
+        file_gap_ts.append(gaps_ts)
         _folder_cum[rec_folder] = cum_offset + nf
 
     # --- Conversion list, in NWB sample numbers ---
@@ -730,7 +750,10 @@ def process_folder(config: dict) -> None:
                  "Counts are NWB samples = recorded packets + interpolated fills.",
                  ""]
     start = 0
-    for i, (f, nf, gaps) in enumerate(zip(data_files, part_frame_counts, file_gaps), 1):
+    anchors = {}            # file name -> Trodes timestamp of its first NWB sample
+    _folder_start = {}      # rec_folder -> NWB sample where that folder's first file starts
+    for i, (f, nf, gaps, gts) in enumerate(zip(data_files, part_frame_counts, file_gaps,
+                                               file_gap_ts), 1):
         if i in read_errors:
             log_lines.append(f"  {i:2d}. {f.name}: ERROR — {read_errors[i]}")
             continue
@@ -741,6 +764,10 @@ def process_folder(config: dict) -> None:
         if filled:
             line += f"  ({nf} recorded + {filled} filled over {len(gaps)} gap(s))"
         log_lines.append(line)
+        log_lines += session_meta.gap_lines(start, gaps, gts)[0]
+        _folder_start.setdefault(f.parent, start)
+        ts0 = _folder_first_ts.get(f.parent)
+        anchors[f.name] = -1 if ts0 is None else ts0 + start - _folder_start[f.parent]
         start += total
     log_lines += ["", f"Total NWB samples: {start}"]
 
@@ -751,11 +778,33 @@ def process_folder(config: dict) -> None:
 
     bad_ch_ids = load_bad_ch(data_folder / "bad_channels.txt")
 
+    # --- What goes into every NWB: the session answers, the conversion settings, and the
+    # filled samples and Trodes anchors exactly as conversion_list.txt states them ---
+    listed = session_meta.read_conversion_list(log_path)
+    for row in listed["files"]:
+        f = next(x for x in data_files if x.name == row["file"])
+        row["first_trodes_timestamp"] = anchors.get(row["file"], -1)
+        row["timestamp_offset"] = session_meta.timestamp_offset(f)
+    _, rate0, _, conv0, _ = converter._get_recording_info(first_file)
+    aid = config.get('animal_id')
+    conversion = {
+        "uv_per_count": conv0 * 1e6,
+        "uv_source": ("preprocessing/rec2nwb/utils/acquisition.py for " + aid
+                      if aid in ANIMAL_UV_PER_BIT else "default for Intan headstages (0.195)"),
+        "rate_hz": rate0,
+        "rate_source": ("preprocessing/rec2nwb/utils/acquisition.py for " + aid
+                        if aid in ANIMAL_SAMPLING_FREQUENCIES else "params.json"),
+        "files": listed["files"], "gaps": listed["gaps"],
+        "bad_channels": sorted(map(str, bad_ch_ids or []),
+                               key=lambda c: (0, int(c)) if c.isdigit() else (1, c)),
+    }
     shared_metadata = {
         'device_type': device_type,
         'session_desc': session_description,
         'electrode_location': electrode_location,
         'exp_desc': exp_desc,
+        'rate_hz': rate0,
+        **session_meta.nwb_metadata(Path(session_file) if session_file else None, stem, conversion),
     }
 
     t0 = time.time()
@@ -817,10 +866,14 @@ def main():
         print(f"Folder {data_folder} does not exist, exiting.")
         sys.exit(1)
 
+    # The upload interview's questions, asked now so every NWB carries the answers
+    session_file = session_meta.interview(
+        SpikeGadgetsRecToNWB().get_data_files(data_folder))
+
     impedance_input = input("Path to impedance file (optional, Enter to skip): ").strip().strip("'\"")
     impedance_path = impedance_input if impedance_input else None
-    electrode_location = input("Electrode location: ").strip()
-    exp_desc = input("Experiment description: ").strip() or "None"
+    electrode_location = input("Electrode location (brain region): ").strip()
+    exp_desc = "None" if session_file else (input("Experiment description: ").strip() or "None")
 
     animal_id = get_animal_id(data_folder)
     device_type = get_or_set_device_type(animal_id)
@@ -841,6 +894,8 @@ def main():
         'animal_id': animal_id,
         'device_type': device_type,
         'shanks': shanks,
+        'session_file': str(session_file) if session_file else None,
+        'interview_asked': True,
     }
 
     process_folder(config)

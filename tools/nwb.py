@@ -137,6 +137,17 @@ def electrodes(device: str) -> list[dict]:
     return rows
 
 
+def _empty(frames: int, width: int, dtype, **io):
+    """An empty (frames, width) dataset, filled afterwards with h5py. An empty iterator with a fixed
+    maxshape works with hdmf 3.14 (no H5DataIO(shape=...)) as well as newer hdmf."""
+    from hdmf.backends.hdf5.h5_utils import H5DataIO
+    from hdmf.data_utils import DataChunkIterator
+    if frames == 0:
+        return H5DataIO(shape=(0, width), dtype=dtype, **io)
+    it = DataChunkIterator(data=None, maxshape=(frames, width), dtype=np.dtype(dtype))
+    return H5DataIO(data=it, **io)
+
+
 def build_nwb(out: Path, lay: dict, name: str, session: dict, original: str, rate: float):
     from pynwb import NWBFile, NWBHDF5IO, TimeSeries
     from pynwb.ecephys import ElectricalSeries
@@ -197,14 +208,14 @@ def build_nwb(out: Path, lay: dict, name: str, session: dict, original: str, rat
     region = nwb.create_electrode_table_region(list(range(NCH)), "all 512 columns in file order")
     uv = lay["uv_per_count"]
     frames, chunk = lay["frames"], (min(max(lay["frames"], 1), 2048), 64)
-    data = H5DataIO(shape=(frames, NCH), dtype=np.int16, chunks=chunk, compression="gzip",
-                    compression_opts=4, shuffle=True)
+    data = _empty(frames, NCH, np.int16, chunks=chunk, compression="gzip",
+                  compression_opts=4, shuffle=True)
     nwb.add_acquisition(ElectricalSeries(
         name="ElectricalSeries", data=data, electrodes=region, rate=rate, starting_time=0.0,
         conversion=(uv * 1e-6) if uv else 1.0, filtering="none (raw counts)",
         description=("Raw counts exactly as recorded. Volts = counts x conversion. " + lay.get("gain_note", ""))))
-    pdata = H5DataIO(shape=(frames, lay["prefix"]), dtype=np.uint8,
-                     chunks=(min(max(frames, 1), 65536), lay["prefix"]), compression="gzip", compression_opts=4)
+    pdata = _empty(frames, lay["prefix"], np.uint8,
+                   chunks=(min(max(frames, 1), 65536), lay["prefix"]), compression="gzip", compression_opts=4)
     nwb.add_acquisition(TimeSeries(
         name="packet_prefix", data=pdata, unit="n.a.", rate=rate, starting_time=0.0,
         description=("Bytes in front of the samples in every packet. Trodes: sync byte, device bytes, "

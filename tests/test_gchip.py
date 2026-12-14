@@ -5,6 +5,7 @@ import hashlib
 import io
 import datetime as dt
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -17,7 +18,8 @@ sys.path.insert(0, str(ROOT / "tools"))
 import gchip  # noqa: E402
 
 
-NWB_PY = Path.home() / "kicad_work/gchip_nwb_venv/bin/python"
+NWB_PY = Path(os.environ.get("GCHIP_NWB_PYTHON") or gchip.config_value("nwb_python", None)
+              or Path.home() / "kicad_work/gchip_nwb_venv/bin/python")
 
 
 class Sandbox:
@@ -606,6 +608,141 @@ class ChipOnlyTests(unittest.TestCase):
         rows2 = self.sb.ingest([rec2], self.sb.session())                       # full form, same day
         self.assertTrue(rows2[0]["path"].startswith("raw/2026/20261210_r101_gc5-1/"))
         self.assertEqual(gchip.check(self.sb.repo, str(self.sb.dest)), [])
+
+    def test_upload_folder_is_person_animal_session(self):
+        rec = self.sb.recording("hsdata_20261210_140509.dat", started="2026-12-10 14:05:09")
+        rows = self.sb.ingest([rec], self.sb.session(), upload_dir="xiaorong_recording")
+        self.assertEqual(rows[0]["path"], "xiaorong_recording/r101/20261210_r101_gc5-1/"
+                         "20261210-140509_r101_gc5-1_nostim_none_labtools-fpga_r01.dat")
+        folder = self.sb.dest / "xiaorong_recording" / "r101" / "20261210_r101_gc5-1"
+        self.assertTrue((folder / "session.json").is_file())
+        self.assertFalse((self.sb.dest / "raw").exists())
+        # check finds the upload folder from the catalog, with or without being told
+        self.assertEqual(gchip.check(self.sb.repo, str(self.sb.dest)), [])
+        self.assertEqual(gchip.check(self.sb.repo, str(self.sb.dest), "xiaorong_recording"), [])
+        # chip standing in for the animal: the animal folder is the chip ID
+        rec2 = self.sb.recording("hsdata_20261211_100000.dat", started="2026-12-11 10:00:00", content=b"y" * 60)
+        rows2 = self.sb.ingest([rec2], self.sb.session(date="2026-12-11", animal="gc5-1", device="gc5-1"),
+                               upload_dir="xiaorong_recording")
+        self.assertTrue(rows2[0]["path"].startswith("xiaorong_recording/gc5-1/20261211_gc5-1/"))
+        # the same content in someone else's folder is still refused
+        dup = self.sb.src / "copy" / rec.name
+        dup.parent.mkdir()
+        dup.write_bytes(rec.read_bytes())
+        (dup.parent / (dup.stem + ".info.json")).write_text(json.dumps({"started": "2026-12-10 14:05:09"}))
+        with self.assertRaises(gchip.GchipError):
+            self.sb.ingest([dup], self.sb.session(), upload_dir="howard_recording")
+        # stray files and a session filed under the wrong animal are reported
+        (folder / "notes.txt").write_text("x")
+        wrong = self.sb.dest / "xiaorong_recording" / "r999" / "20261210_r101_gc5-1"
+        wrong.mkdir(parents=True)
+        (wrong / "session.json").write_text("{}")
+        errs = gchip.check(self.sb.repo, str(self.sb.dest))
+        self.assertTrue(any("notes.txt" in e for e in errs), errs)
+        self.assertTrue(any("r999" in e and "animal" in e for e in errs), errs)
+
+    def shank_session(self):
+        """A Trodes session as rec2nwb_interp leaves it: the .rec in its folder, shank NWBs, extras."""
+        folder = self.sb.src / "B4-NR3_20261210"
+        recdir = folder / "B4-NR3_passive_20261210_122145.rec"
+        (recdir / "B4-NR3_passive_20261210_122145.DIO").mkdir(parents=True)
+        rec = recdir / "B4-NR3_passive_20261210_122145.rec"
+        rec.write_bytes(b"trodes" * 100)
+        for i in (1, 2):
+            (recdir / "B4-NR3_passive_20261210_122145.DIO" /
+             f"B4-NR3_passive_20261210_122145.dio_Controller_Din{i}.dat").write_bytes(bytes([i]) * 20)
+        shanks = []
+        for k in range(4):
+            f = folder / f"B4-NR3_20261210sh{k}.nwb"
+            f.write_bytes(gchip.HDF5_MAGIC + bytes([k]) * 50)
+            shanks.append(str(f))
+        (folder / "bad_channels.txt").write_text("12\n40\n")
+        (folder / "conversion_list.txt").write_text("1. rec: 100 samples [nwb 0-99]\n")
+        (folder / "B4_NR3_drifting_grating_exp_20261210_122157.txt").write_text("trial,ori\n1,0\n")
+        extras = [str(recdir / "B4-NR3_passive_20261210_122145.DIO"), str(folder / "bad_channels.txt"),
+                  str(folder / "conversion_list.txt"),
+                  str(folder / "B4_NR3_drifting_grating_exp_20261210_122157.txt")]
+        sess = self.sb.session(system="trodes", animal="gc5-1", device="gc5-1", stimulation="unk")
+        return rec, shanks, extras, sess
+
+    def test_shank_nwbs_go_up_in_place_of_the_recording(self):
+        rec, shanks, extras, sess = self.shank_session()
+        plans = gchip.ingest([rec], sess, str(self.sb.dest), "XR", repo=self.sb.repo, dry_run=True,
+                             upload_dir="xiaorong_recording", shank_nwbs=shanks, extras=extras)
+        text = gchip.format_plan(plans, gchip.load_session(sess), str(self.sb.dest), plans[0]["confirm"])
+        self.assertIn("B4-NR3_20261210sh3.nwb", text)
+        self.assertIn("bad_channels.txt", text)
+        self.assertFalse(self.sb.dest.exists())                                   # name changes nothing
+        rows = self.sb.ingest([rec], sess, upload_dir="xiaorong_recording", shank_nwbs=shanks, extras=extras)
+        stem = "20261210-122145_gc5-1_stim-unk_none_trodes_r01"
+        folder = self.sb.dest / "xiaorong_recording" / "gc5-1" / "20261210_gc5-1"
+        self.assertEqual([r["name"] for r in rows], [f"{stem}.sh{k}.nwb" for k in range(4)])
+        self.assertEqual(sorted(x.name for x in folder.iterdir()),
+                         sorted([f"{stem}.sh{k}.nwb" for k in range(4)]
+                                + [f"{stem}.meta.json", f"{stem}.files", "session.json"]))
+        self.assertFalse(any(x.suffix == ".rec" for x in folder.rglob("*")))     # recording stays local
+        self.assertEqual(sorted(x.name for x in (folder / f"{stem}.files").iterdir()), sorted([
+            "B4-NR3_passive_20261210_122145.dio_Controller_Din1.dat",
+            "B4-NR3_passive_20261210_122145.dio_Controller_Din2.dat", "bad_channels.txt",
+            "conversion_list.txt", "B4_NR3_drifting_grating_exp_20261210_122157.txt"]))
+        for k in range(4):
+            self.assertEqual((folder / f"{stem}.sh{k}.nwb").read_bytes(), Path(shanks[k]).read_bytes())
+        meta = json.loads((folder / f"{stem}.meta.json").read_text())
+        self.assertEqual(meta["format"], "nwb-shanks")
+        self.assertEqual(meta["original"]["sha256"], hashlib.sha256(rec.read_bytes()).hexdigest())
+        self.assertEqual(len(meta["shanks"]), 4)
+        self.assertEqual(len(meta["files"]), 5)
+        self.assertEqual(gchip.check(self.sb.repo, str(self.sb.dest)), [])
+        # the same recording again, in any folder and in any form, is refused
+        with self.assertRaises(gchip.GchipError):
+            gchip.ingest([rec], sess, str(self.sb.dest), "XR", repo=self.sb.repo, dry_run=True)
+        with self.assertRaises(gchip.GchipError):
+            gchip.ingest([rec], sess, str(self.sb.dest), "XR", repo=self.sb.repo, dry_run=True,
+                         upload_dir="other_recording", shank_nwbs=shanks)
+        # find says it is uploaded
+        found = gchip.find_recordings([rec.parent.parent], self.sb.repo)
+        self.assertEqual(len(found), 1)                                    # DIO .dat files are not recordings
+        self.assertTrue(found[0]["uploaded_as"].endswith(".sh0.nwb"))
+        # a stray file in .files/ without its meta is reported
+        (folder / f"{stem}.meta.json").rename(folder / "moved.txt")
+        self.assertTrue(any(".meta.json is missing" in e for e in gchip.check(self.sb.repo, str(self.sb.dest))))
+
+    def test_shank_nwbs_must_be_complete_and_real(self):
+        rec, shanks, extras, sess = self.shank_session()
+        def plan(sh, **kw):
+            return gchip.ingest([rec], sess, str(self.sb.dest), "XR", repo=self.sb.repo, dry_run=True,
+                                upload_dir="xiaorong_recording", shank_nwbs=sh, **kw)
+        for bad in (shanks[1:], shanks[:2] + shanks[3:], shanks + shanks[:1]):    # sh0 / sh2 missing, twice
+            with self.assertRaises(gchip.GchipError):
+                plan(bad)
+        Path(shanks[3]).write_bytes(b"not hdf5")
+        with self.assertRaises(gchip.GchipError):
+            plan(shanks)
+        Path(shanks[3]).write_bytes(gchip.HDF5_MAGIC + b"ok")
+        with self.assertRaises(gchip.GchipError):                                 # the recording as an extra
+            plan(shanks, extras=[str(rec)])
+        with self.assertRaises(gchip.GchipError):                                 # not with lossless --nwb
+            plan(shanks, nwb=True)
+        other = self.sb.recording("hsdata_20261210_150000.dat", started="2026-12-10 15:00:00")
+        with self.assertRaises(gchip.GchipError):                                 # one recording at a time
+            gchip.ingest([rec, other], sess, str(self.sb.dest), "XR", repo=self.sb.repo, dry_run=True,
+                         shank_nwbs=shanks)
+
+    def test_upload_folder_name_is_checked(self):
+        rec = self.sb.recording("hsdata_20261210_140509.dat", started="2026-12-10 14:05:09")
+        for bad in ("raw", "incoming", "derived", "a/b", "../up", "has space"):
+            with self.assertRaises(gchip.GchipError, msg=bad):
+                gchip.ingest([rec], self.sb.session(), str(self.sb.dest), "HW", repo=self.sb.repo,
+                             dry_run=True, upload_dir=bad)
+
+    def test_move_never_takes_from_an_upload_folder(self):
+        rec = self.sb.recording("hsdata_20261210_140509.dat", started="2026-12-10 14:05:09")
+        rows = self.sb.ingest([rec], self.sb.session(), upload_dir="xiaorong_recording")
+        stored = self.sb.dest / rows[0]["path"]
+        with self.assertRaises(gchip.GchipError):
+            gchip.ingest([stored], self.sb.session(), str(self.sb.dest), "HW", repo=self.sb.repo,
+                         dry_run=True, move=True)
+        self.assertTrue(stored.is_file())
 
 if __name__ == "__main__":
     unittest.main()

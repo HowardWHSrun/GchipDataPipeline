@@ -1,6 +1,9 @@
 {
   "dest": "/Volumes/LABSERVER/gchip_data  or  labserver:gchip_data (an rclone remote)",
   "by": "your initials",
+  "upload_dir": "your own folder directly under dest, e.g. xiaorong_recording (sessions go to <it>/<animal>/<session>/); leave out only on Howard's account (raw/)",
+  "nwb_python": "python with pynwb, h5py, numpy (for --nwb), e.g. C:\\Users\\you\\.conda\\envs\\ms10\\python.exe",
+  "nwb_tmp": "local folder with room for one NWB file while it is checked, e.g. D:\\nwb_tmp",
   "sortout": "folder where preprocessing/sorting writes sorted output",
   "trodesexport": "full path to trodesexport.exe, if not in C:\\Program Files\\Trodes"
 }

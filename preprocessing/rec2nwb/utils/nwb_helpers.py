@@ -20,29 +20,46 @@ _NWB_DSET_PATH = "acquisition/ElectricalSeries/data"
 # NWBFile construction
 # ---------------------------------------------------------------------------
 
-def make_nwbfile(session_start_time, metadata: dict) -> NWBFile:
-    """Create a bare NWBFile from a metadata dict."""
-    return NWBFile(
+def make_nwbfile(session_start_time, metadata: dict, shank: int = None) -> NWBFile:
+    """Create an NWBFile from a metadata dict (utils/session_meta.nwb_metadata adds the session
+    answers, the pipeline name and the filled-sample and Trodes-time tables)."""
+    stem = metadata.get("identifier_stem")
+    people = metadata.get("experimenter", "Zhang, Xiaorong")
+    kwargs = dict(
         session_description=metadata.get("session_desc", "NWB recording"),
-        identifier=str(uuid4()),
+        identifier=(f"{stem}.sh{shank}" if stem and shank is not None else stem or str(uuid4())),
         session_start_time=session_start_time,
-        experimenter=[metadata.get("experimenter", "Zhang, Xiaorong")],
+        experimenter=list(people) if isinstance(people, (list, tuple)) else [people],
         lab=metadata.get("lab", "XL Lab"),
         institution=metadata.get("institution", "Rice University"),
-        experiment_description=metadata.get("exp_desc", "None"),
+        experiment_description=metadata.get("experiment_description") or metadata.get("exp_desc", "None"),
         session_id=metadata.get("session_id", "None"),
     )
+    for key in ("keywords", "notes", "source_script", "source_script_file_name"):
+        if metadata.get(key):
+            kwargs[key] = metadata[key]
+    if metadata.get("subject"):
+        from pynwb.file import Subject
+        kwargs["subject"] = Subject(**metadata["subject"])
+    nwbfile = NWBFile(**kwargs)
+    if "filled_samples" in metadata:
+        from rec2nwb.utils.session_meta import add_tables
+        add_tables(nwbfile, metadata, metadata["rate_hz"])
+    return nwbfile
 
 
 def add_electrodes_to_nwb(nwbfile: NWBFile, electrode_df: pd.DataFrame,
-                           ishank: int, electrode_location: str):
+                           ishank: int, electrode_location: str, metadata: dict = None):
     """
     Add a device, electrode group, and all electrodes from electrode_df to nwbfile.
 
     Returns:
         electrode_table_region for use in ElectricalSeries.
     """
-    device = nwbfile.create_device(name="--", description="--", manufacturer="--")
+    metadata = metadata or {}
+    device = nwbfile.create_device(name=metadata.get("device_name", "--"),
+                                   description=metadata.get("device_description", "--"),
+                                   manufacturer=metadata.get("device_manufacturer", "--"))
     nwbfile.add_electrode_column(name="label", description="label of electrode")
     probe_columns = {
         "contact_id": "Stable ProbeInterface contact ID",
@@ -81,7 +98,7 @@ def add_electrodes_to_nwb(nwbfile: NWBFile, electrode_df: pd.DataFrame,
 
 def make_electrical_series(data, electrode_table_region, sampling_freq: float,
                             conversion: float, offset: float,
-                            chunked: bool = True) -> ElectricalSeries:
+                            chunked: bool = True, description: str = None) -> ElectricalSeries:
     """
     Wrap data in an ElectricalSeries with HDF5 compression.
 
@@ -103,6 +120,8 @@ def make_electrical_series(data, electrode_table_region, sampling_freq: float,
         rate=float(sampling_freq),
         conversion=conversion,
         offset=offset,
+        description=description or "no description",
+        filtering="none (raw counts; gaps filled, see invalid_times)" if description else None,
     )
 
 
