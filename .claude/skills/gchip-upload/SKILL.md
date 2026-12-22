@@ -31,8 +31,10 @@ session or a file name; a "suggested" answer is only a suggestion to confirm.
 - No AskUserQuestion: ask in plain text, numbered, all at once.
 - No animal ID (old recordings): the chip ID stands in. Pass it as both `--animal` and `--device`; the
   name then carries it once.
-- New animal or device: ask for its ID and species (animal) or chip and probe (device), then
-  `python3 tools/gchip.py add animal <id> --set species=<...>`. New experiment, system or step
+- New animal or device: a new animal's ID is its chip name (for example `b3-1`); ask for its species
+  and, if known, sex (`m`/`f`/`unk`), DOB and surgery date (`YYYY-MM-DD`); a device needs chip and
+  probe. Then `python3 tools/gchip.py add animal <id> --set species=<...> [--set sex=<...>
+  --set dob=<...> --set surgery_date=<...>]`. New experiment, system or step
   codes come from Howard or Xiaorong only.
 - Stimulation: "no", "the same pattern in every run" (ask for the CSV that was sent) or "it
   differs by run" (ask which runs, and their pattern files). A new pattern needs one line on what
@@ -42,7 +44,8 @@ session or a file name; a "suggested" answer is only a suggestion to confirm.
 
 ```bash
 python3 tools/gchip.py session <files> --people HW,XR --animal <id> --device <id> --system <id> \
-  --experiments none --reference "<answer>" --software "<answer>" --nostim   # or --stim-pattern P.csv [--stim-desc "..."]
+  --experiments none --gain <N> --reference "<answer>" --software "<answer>" --nostim   # or --stim-pattern P.csv [--stim-desc "..."]
+# --gain: the chip gain the person set, a whole number from 1 (uV/count = 0.4166 / gain); leave it out when `ask` does not ask it
 ```
 
 It writes `<recordings folder>/<session>.session.json` and refuses missing or unknown answers:

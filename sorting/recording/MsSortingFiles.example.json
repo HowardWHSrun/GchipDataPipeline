@@ -31,18 +31,14 @@
     },
     "recordings": [
         {
-            "path": "<data root>\\B4-NR3\\B4-NR3_20261120",
+            "path": "<data root>\\v2-2\\20261103-175426_v2-2_stim-unk_unk_trodes_r01.nwb",
             "shanks": [
                 0,
                 1,
                 2,
                 3
             ],
-            "animal_id": "B4-NR3",
-            "direct_sort": true,
-            "device_type": "NET-EBL-4-512_GCv2",
-            "source_format": "spikegadgets",
-            "remove_artifacts": false
+            "remove_artifacts": true
         }
     ]
 }

@@ -4,7 +4,7 @@ Ground truth: the same hybrid as the 14 Dec V1 test. B3-2R1 (3 Dec, Lab Tools .d
 128 contacts, 24 injected units (40-200 uV peaks, 2-15 Hz, seed 7). The .dat is only read.
 
 Current pipeline, unchanged:
-  1. Sort: Xiaorong's MsSorting._sort_shank (GchipDataPipeline/preprocessing): artifact repair (rolling_std), global
+  1. Sort: Xiaorong's MsSorting._sort_shank (GchipDataPipeline/sorting): artifact repair (rolling_std), global
      median reference, 300-6000 Hz, whitening, MountainSort 5 scheme 2, with the sorter_params of
      MsSortingFiles.example.json. Only additions: ms5_seed 7 (repeatable run) and fast_nwb_read off (not NWB).
   2. Extensions as MsSorting._compute_metrics (without its unit plots, which change no number).
@@ -29,8 +29,8 @@ from pathlib import Path
 
 import numpy as np
 
-PRE = Path(__file__).resolve().parents[2] / "preprocessing"   # Xiaorong's code in this repo
-sys.path.insert(0, str(PRE))
+REPO = Path(__file__).resolve().parents[2]   # Xiaorong's code: sorting/, with helpers in tools/
+sys.path[:0] = [str(REPO), str(REPO / "tools")]
 import spikeinterface as si
 import spikeinterface.comparison as scmp
 import spikeinterface.curation as scur
@@ -110,7 +110,7 @@ def main():
     say("hybrid ready:", N_UNITS, "units; peaks", peaks.round(0).tolist())
 
     # 3. the lab's sort, as it is
-    params = json.load(open(PRE / "sorting/recording/MsSortingFiles.example.json"))["sorter_params"]
+    params = json.load(open(REPO / "sorting/recording/MsSortingFiles.example.json"))["sorter_params"]
     params.update(ms5_seed=SEED, fast_nwb_read=False)
     sort_dir = OUT / "sort"
     sort_dir.mkdir(exist_ok=True)

@@ -19,9 +19,11 @@ Every G-chip recording on the server has one name, made by `tools/gchip.py`. The
 | 5 | `experiments` | What else was going on, codes from [`registry/experiments.csv`](registry/experiments.csv), sorted, joined with `+`. `none` when nothing else was done; `unk` only for old recordings where it was never written down. | `none`, `saline`, `resistor-load+saline` |
 | 6 | `system` | What recorded it, an ID from [`registry/systems.csv`](registry/systems.csv). | `trodes`, `labtools-fpga` |
 | 7 | `run` | `r01`, `r02`, … in start-time order within the session folder. | `r03` |
-| | `ext` | `.nwb` on the server (a lossless copy; the original rebuilds byte for byte), otherwise the original file type, lower case: `.rec` `.dat` `.pkt` `.bin` `.spikes`. | `.nwb` |
+| | `ext` | `.nwb` on the server (`tools/nwb.py`: one file per recording, dropped packets filled, channels stored shank by shank; the original rebuilds byte for byte), otherwise the original file type, lower case: `.rec` `.dat` `.pkt` `.bin` `.spikes`. | `.nwb` |
 
 **No animal ID: the chip ID stands in, written once.** When a recording's animal has no ID of its own, the chip ID is used as the animal ID (Xiaorong, 14 Dec 2026) and appears once: `<start>_<chip>_<stim>_<experiments>_<system>_r<run><ext>`, in folder `<YYYYMMDD>_<chip>/`, with `animal` = `device` = the chip ID in `session.json`. Example: `20261016-152411_v2-b3-1_nostim_none_trodes_r01.nwb`. Every recording uploaded before 14 Dec 2026 is named this way, because none had an animal ID written down. New recordings use the full form with the animal's own ID.
+
+**Animals are named by their chip name** (Xiaorong, 21 Dec 2026): the animal ID is the short chip name written on the cage card, lower case, for example `b3-1` (formerly `m1015`, carrying chip `v2-b3-1`) and `b2-2` (chip `v2-2`). The device field keeps the chip's ID from `devices.csv`, so a name carries both: `20261222-140000_b3-1_v2-b3-1_nostim_none_trodes_r01.nwb`. Each animal's row in [`registry/animals.csv`](registry/animals.csv) also holds `sex` (`m`, `f` or `unk`), `dob` and `surgery_date` (`YYYY-MM-DD` or `unk`); a blank means not filled in yet, and only the person fills them in. When the card gives only the age on delivery, `dob` is the delivery date minus that age, only if the person says so, and the notes say it is an estimate (Xiaorong, 21 Dec 2026: mice are 10 weeks old on delivery).
 
 Characters: lower-case letters, digits, `-` inside a field, `_` only between fields, `+` only between experiment codes. No spaces, no capitals, no dates written any other way.
 
@@ -35,7 +37,7 @@ They share the recording's name up to the extension:
 | `<stem>.info.json` | Lab Tools | system, gain, mains pickup as Lab Tools saw them |
 | `<stem>.events.json` | Lab Tools FPGA stimulation | stimulation commands and times |
 | `<stem>.stdout.txt` | Lab Tools FPGA stream | the stream's own log |
-| `<stem>.sh<N>.nwb` | `rec2nwb_interp` (shank NWB upload) | shank N of the recording; lost packets are filled, so the original cannot be rebuilt from it. Every shank of the recording is uploaded, `sh0` up. In the catalog, one row per shank |
+| `<stem>.sh<N>.nwb` | `rec2nwb_interp`, removed (shank NWB upload, before 20 Dec 2026; `--nwb` now makes one file that does both) | shank N of the recording; lost packets are filled, so the original cannot be rebuilt from it. Every shank of the recording is uploaded, `sh0` up. In the catalog, one row per shank |
 | `<stem>.files/` | the person (`--extra`) | files that go with the recording, under their own names: the Trodes DIO export, `bad_channels.txt`, the conversion list (where gaps were filled), experiment logs (for example a drifting-grating log). Their names and SHA-256 are in `<stem>.meta.json` |
 
 **What a session holds: the recording, or all its shank NWBs.** For each recording, upload either the recording itself (`.rec`/`.dat`, or its lossless `.nwb` with `--nwb`), or every one of its shank NWBs (`--shank-nwb`) with the files that say where gaps were filled (`--extra`: DIO, bad channels, conversion list) and any experiment data. With shank NWBs the recording stays on the recording computer; its name, size and SHA-256 go in `<stem>.meta.json`. Other results (layer maps, ripple maps, sorting) stay local or go to `derived/`.
@@ -80,7 +82,7 @@ Written by the upload interview from the person's answers (`gchip.py upload`, or
 | `software` | yes | Lab Tools commit or Trodes version |
 | `stimulation` | yes | `null` for none, or `{pattern_file, description, clock_khz, reset_ms, …}` |
 | `firmware` | no | FPGA design ID, MCU firmware |
-| `gain` | no | `{left, right}` codes when known |
+| `gain` | yes (from 20 Dec 2026) | chip gain, a whole number from 1: µV per count = 0.4166 / gain. Lab Tools files that give `{left, right}` codes in their `.info.json` keep those, and the question is not asked |
 | `notes` | no | anything else: signal generator settings, anaesthesia, events during the session |
 
 Per-run differences (one run with stimulation, the next without; a run in saline) are answered in the interview (`--for FILE nostim`, `--for FILE stim=P.csv`, `--for FILE exp=saline`) and end up in that run's name.

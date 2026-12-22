@@ -1,30 +1,32 @@
-import spikeinterface.preprocessing as sp
+"""Screen bad channels by eye, shank by shank, with suggestions from each channel's neighbours.
+
+Reads a raw Trodes .rec or Lab Tools .dat (as recorded, no Neo), an NWB made by tools/nwb.py
+(one file, all shanks), or an older folder of shank NWBs. Channel ids are the recording
+channels (hwChan) for raw files and new NWBs alike, so one bad_channels.txt serves both.
+
+bad_channels.txt (one channel id per line) is written next to the file (or in the shank-NWB
+folder). Channels already listed start ticked; untick to clear them. Screening images go to
+<sortout>/<animal>/<recording>/shank<N>/.
+"""
+import json
+import random
+import re
+import sys as _sys
+from pathlib import Path
+
 import matplotlib.pyplot as plt
-from matplotlib.widgets import CheckButtons, Button, Slider
 import numpy as np
 import pandas as pd
-from pathlib import Path
-from spikeinterface import extractors as se
-import shutil
-import re
-import random
-import json
-import sys as _sys
-from pathlib import Path as _Path
-_PRE = str(_Path(__file__).resolve().parents[1])  # preprocessing/
-if _PRE not in _sys.path:
-    _sys.path.insert(0, _PRE)
-from rec2nwb.utils.preproc_func import get_or_set_device_type, get_animal_id, find_bad_ch_candidates
-from rec2nwb.utils.probes import probe_for_channels
-from rec2nwb.utils.spikegadgets import read_rec
-from rec2nwb.utils.direct_recording import SamplingFrequencyRecording
-from rec2nwb.utils.acquisition import ANIMAL_SAMPLING_FREQUENCIES, ANIMAL_UV_PER_BIT
-from rec2nwb.utils.file_io import load_bad_ch, merge_bad_ch
-from sorting.recording.ss_proc_func import get_sortout_folder
+import spikeinterface.preprocessing as sp
+from matplotlib.widgets import Button, CheckButtons, Slider
 
-
-from rec2nwb.utils.electrode import get_all_shanks, get_ch_index_on_shank
-
+_REPO = Path(__file__).resolve().parents[1]
+for _p in (str(_REPO / "tools"), str(_REPO)):  # gchip_io; the sorting package
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
+from gchip_io import (bad_channel_file, is_raw, load_bad_ch, merge_bad_ch,  # noqa: E402
+                      nwb_identity, shank_recordings)
+from sorting.recording.ss_proc_func import get_sortout_folder  # noqa: E402
 
 # Trace colour for each kind of suggested bad channel (see find_bad_ch_candidates)
 CANDIDATE_COLORS = {'dead': 'tab:blue', 'noise': 'tab:red', 'out': 'tab:orange'}
@@ -32,17 +34,48 @@ CANDIDATE_COLORS = {'dead': 'tab:blue', 'noise': 'tab:red', 'out': 'tab:orange'}
 ROWS_PER_COLUMN = 32
 
 
-def get_n_shank(device_type: str) -> int:
-    return len(get_all_shanks(device_type))
+def find_bad_ch_candidates(rec, n_neighbors=11, dead_channel_threshold=-0.5,
+                           outside_channels_location="top", seed=0) -> dict:
+    r"""
+    Suggest bad channels from how each channel compares with its depth neighbours.
+
+    SpikeInterface's ``coherence+psd`` detector (the IBL method), as the LGN
+    pipeline's ``get_bad_ch_id`` ran it, but it only returns labels for the
+    screener to show; it neither drops channels nor writes files.
+
+    - ``dead``: much less similar to its neighbours than expected. On B4-NR3
+      these were quiet channels that nearly copy one other channel (shorted or
+      disconnected contacts).
+    - ``noise``: high-frequency power far above the rest.
+    - ``out``: the surface end of the shank has lost similarity (outside the brain).
+
+    Args:
+        rec: Raw recording of one shank with channel locations; the detector
+            high-passes it itself.
+        n_neighbors: Neighbours along depth to compare with. LGN used 5 on
+            32-channel shanks; 11 (SpikeInterface's default) suits 128 channels.
+        dead_channel_threshold: SpikeInterface's -0.5; higher flags more channels
+            as dead. LGN used -0.2, which on B4-NR3 20261120 flagged 14-25 of 128
+            channels per shank against 7-19 at -0.5.
+        outside_channels_location: SpikeInterface sorts channels by ascending y
+            and calls the high-y end "top". ContinualLearning's
+            identify_layers.py (which handles GCv2) takes y = 0 as the probe tip,
+            so the brain surface is the high-y end: "top". Not yet checked
+            against GCv2 probe documentation.
+        seed: Fixes the random data chunks so repeated runs agree.
+
+    Returns:
+        dict: {channel_id (str): "dead" | "noise" | "out"} for flagged channels.
+    """
+    _, labels = sp.detect_bad_channels(
+        rec, method="coherence+psd", n_neighbors=n_neighbors,
+        dead_channel_threshold=dead_channel_threshold,
+        outside_channels_location=outside_channels_location, seed=seed)
+    return {str(c): str(l) for c, l in zip(rec.get_channel_ids(), labels) if l != "good"}
 
 
 def format_impedance(imp):
-    """
-    Format the impedance value:
-      - If imp >= 1e6: show as x.xx Mohm.
-      - If imp >= 1e3: show as xxxk Ω.
-      - Else, show as integer ohms.
-    """
+    """x.xx Mohm, xxxk Ω or integer ohms; N/A when unknown."""
     if pd.isna(imp) or imp == 0:
         return "N/A"
     if imp >= 1e6:
@@ -54,39 +87,17 @@ def format_impedance(imp):
 
 
 class BadChannelScreener:
-    """Unified bad channel screener for Intan, SpikeGadgets and converted NWB data."""
-
-    def __init__(self, recording_method: str):
-        """
-        Initialize screener with recording method.
-
-        Args:
-            recording_method: 'intan', 'spikegadget_rec', or 'nwb' (per-shank
-                ``<session>sh<N>.nwb`` files written by rec2nwb)
-        """
-        if recording_method not in ['intan', 'spikegadget_rec', 'nwb']:
-            raise ValueError("Recording method must be 'intan', 'spikegadget_rec' or 'nwb'")
-        self.recording_method = recording_method
+    """Bad channel screener for raw .rec/.dat files and pipeline NWBs."""
 
     @staticmethod
-    def _nwb_shank_files(data_folder: Path) -> dict:
-        """Map shank number -> ``*sh<N>.nwb`` file in the folder."""
-        files = {}
-        for p in sorted(data_folder.glob('*.nwb')):
-            m = re.search(r'sh(\d+)\.nwb$', p.name)
-            if m:
-                files.setdefault(int(m.group(1)), p)
-        return files
-
-    @staticmethod
-    def _preprocess(recording, max_seconds: float = 60, groups=None):
-        """First ``max_seconds`` of data, bandpassed 300-6000 Hz and median-referenced."""
+    def _preprocess(recording, max_seconds: float = 60):
+        """First ``max_seconds`` of one shank, bandpassed 300-6000 Hz and median-referenced."""
         fs = recording.sampling_frequency
         max_samples = min(recording.get_num_samples(), int(max_seconds * fs))
         print(f"Using first {max_samples/fs:.1f} seconds of data for screening")
         rec = recording.frame_slice(start_frame=0, end_frame=max_samples)
         rec = sp.bandpass_filter(rec, freq_min=300, freq_max=6000, dtype=np.float32)
-        return sp.common_reference(rec, reference='global', operator='median', groups=groups)
+        return sp.common_reference(rec, reference='global', operator='median')
 
     @staticmethod
     def _suggest(shank_recording, max_seconds: float = 60) -> dict:
@@ -99,16 +110,9 @@ class BadChannelScreener:
             print(f"Neighbour-based suggestions skipped: {e}")
             return {}
 
-    def _load_nwb_shank(self, nwb_path: Path):
-        """Load one converted shank: (traces, channel names, impedance, x, y, fs, in_uv,
-        suggested bad channels {name: label}).
-
-        Channel names come from the electrode label ``shank<N>:<name>``, so they
-        match the names used in bad_channels.txt. Channels already marked bad
-        were dropped at conversion and are not in the file.
-        """
-        from rec2nwb.utils.nwb_recording import read_nwb_recording
-        recording = read_nwb_recording(str(nwb_path))
+    def _load_shank(self, recording):
+        """(traces, channel names, impedance, x, y, fs, in_uv, suggested {name: label}).
+        Old shank NWBs name channels by their electrode label ``shank<N>:<name>``."""
         print(f"Recording info: {recording.get_num_channels()} channels, "
               f"{recording.get_num_samples()} samples, {recording.sampling_frequency} Hz")
         keys = recording.get_property_keys()
@@ -117,171 +121,44 @@ class BadChannelScreener:
         else:
             names = np.array([str(c) for c in recording.get_channel_ids()])
         imp = recording.get_property('imp') if 'imp' in keys else np.full(len(names), np.nan)
-        locs = recording.get_channel_locations()
+        if recording.has_probe() or 'location' in keys:
+            locs = recording.get_channel_locations()
+        else:
+            print("No probe positions: channels shown in recording order.")
+            locs = np.column_stack([np.zeros(len(names)), -np.arange(len(names), dtype=float)])
         in_uv = recording.has_scaleable_traces()
         trace = self._preprocess(recording).get_traces(return_in_uV=in_uv)
         name_of = dict(zip((str(c) for c in recording.get_channel_ids()), names))
-        candidates = {name_of[c]: lab for c, lab in self._suggest(recording).items()}
+        candidates = ({name_of[c]: lab for c, lab in self._suggest(recording).items()}
+                      if recording.has_probe() or 'location' in keys else {})
         return (trace, names, np.asarray(imp, dtype=float), locs[:, 0], locs[:, 1],
                 recording.sampling_frequency, in_uv, candidates)
 
-    def _setup_spikegadget_files(self, data_file: Path):
-        """Copy params.json next to the .rec file so SpikeInterface can find it."""
-        if self.recording_method != 'spikegadget_rec':
-            return
-        params_path = Path(__file__).resolve().parents[1] / "rec2nwb" / "utils" / "params.json"
-        if params_path.exists():
-            shutil.copy2(params_path, data_file.parent)
-        else:
-            print("Warning: params.json not found. SpikeGadgets reading may fail.")
-    
-    def _read_recording(self, data_file: Path):
-        """Read recording data based on recording method."""
-        if self.recording_method == 'intan':
-            recording = se.read_intan(data_file, stream_id='0')
-        else:  # spikegadget_rec
-            self._setup_spikegadget_files(data_file)
-            recording = read_rec(data_file)
-        return recording
-
-    def _get_channel_info(self, ishank: int, device_type: str, impedance_path: Path = None, recording=None):
-        """Get channel information for a specific shank."""
-        # Get channel indices and coordinates for this shank
-        channel_index, xcoord, ycoord = get_ch_index_on_shank(ishank, device_type)
-        
-        # Handle impedance data and channel names
-        impedance_sh = None
-        channel_ids = None
-        
-        if impedance_path and impedance_path.exists():
-            impedance_table = pd.read_csv(impedance_path)
-            impedance = impedance_table['Impedance Magnitude at 1000 Hz (ohms)'].to_numpy()
-            channel_name = impedance_table['Channel Name'].to_numpy()
-            impedance_sh = impedance[channel_index]
-            channel_ids = channel_name[channel_index]
-        else:
-            # Get channel names from recording if available
-            if recording is not None:
-                all_channel_ids = recording.get_channel_ids()
-                if self.recording_method == 'intan':
-                    channel_ids = np.array([all_channel_ids[i] for i in channel_index])
-                else:  # spikegadget_rec: bare numeric strings
-                    channel_ids = np.array([str(i) for i in channel_index])
-            else:
-                if self.recording_method == 'intan':
-                    channel_ids = np.array([f"ch{i}" for i in channel_index])
-                else:  # spikegadget_rec
-                    channel_ids = np.array([str(i) for i in channel_index])
-            impedance_sh = np.full(len(channel_index), np.nan)
-        
-        return channel_index, channel_ids, impedance_sh, xcoord, ycoord
-
-    def _get_all_channel_groups(self, n_shank: int, device_type: str, impedance_path: Path = None, recording=None):
-        """Get all channel groups for common reference."""
-        all_groups = []
-        for s in range(n_shank):
-            ch_idx, ch_ids, _, _, _ = self._get_channel_info(s, device_type, impedance_path, recording)
-            if self.recording_method == 'intan':
-                all_groups.append(ch_ids.tolist())
-            else:  # spikegadget_rec
-                all_groups.append([str(i) for i in ch_idx])
-        return all_groups
-
-    def get_data_files(self, data_folder: Path) -> list:
-        """Get list of data files based on recording method."""
-        if self.recording_method == 'nwb':
-            data_files = list(self._nwb_shank_files(data_folder).values())
-            if not data_files:
-                raise FileNotFoundError("No *sh<N>.nwb files found in the specified folder.")
-            return data_files
-        if self.recording_method == 'intan':
-            # Get .rhd or .rhs files, exclude macOS system files
-            data_files = sorted(
-                p for p in data_folder.iterdir()
-                if p.suffix.lower() in ('.rhd', '.rhs') and not p.name.startswith("._"))
-        else:  # spikegadget_rec
-            def _part_num(p: Path) -> int:
-                m = re.search(r'\.part(\d+)\.rec$', p.name)
-                return int(m.group(1)) if m else 0
-            data_files = sorted(
-                (p for p in data_folder.rglob('*.rec') if p.is_file()), key=_part_num)
-
-        if not data_files:
-            file_types = ".rhd/.rhs" if self.recording_method == 'intan' else ".rec"
-            raise FileNotFoundError(f"No {file_types} files found in the specified folder.")
-        
-        return data_files
-
-    def get_session_description(self, data_folder: Path) -> str:
-        """Extract session description from folder path."""
-        if self.recording_method == 'spikegadget':
-            # For SpikeGadgets: extract from .rec folder
-            folder_str = str(data_folder)
-            pattern = r'[\\\/]([^\\\/]+)\.rec$'
-            match = re.search(pattern, folder_str)
-            if match:
-                return match.group(1)
-            return data_folder.stem
-        else:
-            # For Intan: use folder name
-            return data_folder.name
-
-    def manual_bad_ch_id(self, animal_id, data_folder: Path, first_file: Path, n_shank: int,
-                        impedance_path: Path = None, device_type: str = "4shank16",
-                        n_segments: int = 10, target_shank=None) -> list:
+    def manual_bad_ch_id(self, path: Path, n_segments: int = 10, target_shank=None,
+                         device: str = None) -> list:
         """
-        Manually screen bad channels across shanks with RANDOM segment selection.
-        Continues until user presses 'Finish' button.
-        
+        Screen bad channels shank by shank with random 3 s segments, until 'Finish'.
+
         Args:
+            path: raw .rec/.dat, an NWB from tools/nwb.py, or a folder of shank NWBs.
             n_segments: Number of random segments to generate for screening (default: 10)
+            target_shank: a shank number or list of them; None = every shank.
+            device: chip ID for a raw file's probe map, when no session file is next to it.
         """
-        bad_file = data_folder / "bad_channels.txt"
+        path = Path(path)
+        bad_file = bad_channel_file(path)
         existing_bad_ch_ids = load_bad_ch(bad_file)
-        is_nwb = self.recording_method == 'nwb'
-        # NWB review only adds to / edits the existing list, so no redo prompt
-        if bad_file.exists() and not is_nwb:
-            answer = input(f"{bad_file} already exists. Redo screening? (y/n): ")
-            if answer.lower() not in ['y', 'yes']:
-                print("Screening aborted. Using existing bad channel file.")
-                return existing_bad_ch_ids
+        ident = nwb_identity(path)
+        kind = ident["kind"]
+        out_root = get_sortout_folder() / ident["animal"] / ident["name"]
 
-        # Derive animal_id and session_id from folder structure
-        session_id = self.get_session_description(data_folder)
-        sortoutfolder = get_sortout_folder()
-        out_root = sortoutfolder / animal_id / session_id
+        print("Loading recording...")
+        recordings = shank_recordings(path, device=device)
+        available = sorted(recordings)
 
-        if is_nwb:
-            nwb_files = self._nwb_shank_files(data_folder)
-            available = sorted(nwb_files)
-        else:
-            # Load recording
-            print("Loading recording...")
-            recording = self._read_recording(first_file)
-            true_fs = ANIMAL_SAMPLING_FREQUENCIES.get(animal_id)
-            if true_fs is not None:   # the file header is wrong for this animal
-                print(f"Sampling rate override for {animal_id}: "
-                      f"{recording.sampling_frequency:g} -> {true_fs:g} Hz")
-                recording = SamplingFrequencyRecording(recording, true_fs)
-            uv_per_bit = ANIMAL_UV_PER_BIT.get(animal_id)
-            if uv_per_bit is not None:
-                print(f"Gain override for {animal_id}: {recording.get_channel_gains()[0]:g} -> "
-                      f"{uv_per_bit:g} uV per step")
-                recording.set_channel_gains(uv_per_bit)
-            fs = recording.sampling_frequency
-            print(f"Recording info: {recording.get_num_channels()} channels, {recording.get_num_samples()} samples, {fs} Hz")
-
-            # Bandpass + median reference within each shank
-            print("Applying bandpass filter and common reference...")
-            all_groups = self._get_all_channel_groups(n_shank, device_type, impedance_path, recording)
-            rec_cr = self._preprocess(recording, groups=all_groups)
-            available = list(range(n_shank))
-
-        # A targeted redo (or NWB review) replaces labels only for the shanks
-        # screened. Start with the existing file so all other labels are kept.
-        # In NWB mode, channels already marked bad are absent from the files,
-        # so they are never screened and stay in the list.
-        all_bad_ch_ids = existing_bad_ch_ids if (target_shank is not None or is_nwb) else []
+        # Labels for shanks not screened now are kept; labels of screened channels are
+        # replaced by what is ticked when Finish is pressed.
+        all_bad_ch_ids = list(existing_bad_ch_ids)
 
         # Vertical scale: µV per channel spacing (starts at 100 µV); kept across segments and shanks
         scale_uv = 100.0
@@ -297,29 +174,12 @@ class BadChannelScreener:
             raise ValueError(f"Shank(s) {invalid} not available; choose from {available}")
         for ishank in shanks_to_screen:
             print(f"Processing shank {ishank}...")
-            # Make output folder for this shank
             out_folder = out_root / f"shank{ishank}"
             out_folder.mkdir(parents=True, exist_ok=True)
 
-            # Get traces for this shank
             print(f"Loading traces for shank {ishank}...")
-            if is_nwb:
-                print(f"Reading {nwb_files[ishank].name}")
-                (trace, display_ids, impedance_sh, xcoord, ycoord,
-                 fs, in_uv, candidates) = self._load_nwb_shank(nwb_files[ishank])
-            else:
-                channel_index, channel_ids, impedance_sh, xcoord, ycoord = self._get_channel_info(
-                    ishank, device_type, impedance_path, recording)
-                in_uv = rec_cr.has_scaleable_traces()
-                if self.recording_method == 'intan':
-                    display_ids = channel_ids
-                else:  # spikegadget_rec: channel IDs are bare numeric strings
-                    display_ids = [str(i) for i in channel_index]
-                trace = rec_cr.get_traces(channel_ids=list(display_ids), return_in_uV=in_uv)
-                # Raw shank channels with their probe positions, for the neighbour comparison
-                shank_rec = recording.select_channels(list(display_ids)).set_probe(
-                    probe_for_channels(device_type, channel_index))
-                candidates = self._suggest(shank_rec)
+            (trace, display_ids, impedance_sh, xcoord, ycoord,
+             fs, in_uv, candidates) = self._load_shank(recordings[ishank])
             if not in_uv:
                 print("Warning: recording has no gain info; traces shown in raw ADC units, not µV.")
             unit = "μV" if in_uv else "ADC"
@@ -357,10 +217,7 @@ class BadChannelScreener:
             print(f"Will screen {len(segment_starts)} RANDOM segments of {segment_duration}s each")
 
             screened_channel_ids = {str(cid) for cid in display_ids}
-            shank_bad = (
-                set(existing_bad_ch_ids) & screened_channel_ids
-                if target_shank is not None else set()
-            )
+            shank_bad = set(existing_bad_ch_ids) & screened_channel_ids
             if shank_bad:
                 print(f"Starting with existing bad channels on shank {ishank}: "
                       f"{sorted(shank_bad)}")
@@ -448,7 +305,7 @@ class BadChannelScreener:
                     checks.append(check)
 
                 fig.suptitle(f"Shank {ishank} | {seg_start/fs:.1f}-{seg_end/fs:.1f}s | "
-                             f"{self.recording_method.upper()} | μm above tip, surface first",
+                             f"{kind.upper()} | μm above tip, surface first",
                              x=0.3, y=0.975, fontsize=11)
                 if candidates:
                     fig.text(0.01, 0.935, "Suggested from neighbours (not ticked):", fontsize=9)
@@ -526,7 +383,7 @@ class BadChannelScreener:
 
                 # Save figure after closing
                 seg_label = f"{int(seg_start/fs)}-{int(seg_end/fs)}s"
-                prefix = "nwb_" if is_nwb else ""  # keep raw-screening images
+                prefix = "" if kind == "raw" else "nwb_"  # keep raw-screening images apart
                 img_path = out_folder / f"{prefix}shank{ishank}_seg_{seg_label}_iter{seg_idx}.png"
                 fig.savefig(img_path, dpi=150)
                 print(f"Saved screening image to: {img_path}")
@@ -549,83 +406,31 @@ class BadChannelScreener:
         print(f"Bad channel IDs saved to {bad_file}")
         return all_bad_ch_ids
 
+
 def main():
-    """Main function to run the bad channel screener."""
-    # Choose recording method
-    print("Choose recording method:")
-    print("1. Intan")
-    print("2. SpikeGadgets (.rec)")
-    print("3. Converted NWB (review <session>sh<N>.nwb files)")
-    choice = input("Enter choice (1, 2 or 3): ").strip()
-
-    if choice == '1':
-        recording_method = 'intan'
-        folder_prompt = "Enter full path to Intan data folder: "
-    elif choice == '2':
-        recording_method = 'spikegadget_rec'
-        folder_prompt = "Enter path to session folder (e.g. <data root>\\B4-NR3\\B4-NR3_20261120): "
-    elif choice == '3':
-        recording_method = 'nwb'
-        folder_prompt = "Enter path to folder with the .nwb files (e.g. <data root>\\B4-NR3\\B4-NR3_20261120): "
-    else:
-        print("Invalid choice. Exiting.")
+    """Ask for the file, then screen it."""
+    path = Path(input("Path to the recording: a .rec or .dat, an .nwb, or a folder of shank "
+                      "NWBs: ").strip().strip('"').strip("'"))
+    if not path.exists():
+        print(f"{path} not found. Exiting.")
         return
+    device = None
+    if is_raw(path) and not sorted(path.parent.glob("*.session.json")):
+        device = input("Chip ID (v2-... uses the GCv2 probe map; Enter if none): ").strip() or None
 
-    # Initialize screener
-    screener = BadChannelScreener(recording_method)
-    
-    # Get inputs
-    data_folder = Path(input(folder_prompt).strip().strip('"').strip("'"))
-    animal_id = get_animal_id(data_folder)
-
-    if recording_method == 'nwb':
-        # Channel names, impedance and geometry are stored in the NWB files
-        impedance_file, device_type = None, None
-        n_shank = len(screener._nwb_shank_files(data_folder))
-        print(f"Found NWB files for {n_shank} shanks.")
-    else:
-        impedance_path_input = input("Please enter the full path to the impedance file (optional, press Enter to skip): ").strip().strip('"').strip("'")
-        impedance_file = Path(impedance_path_input) if impedance_path_input else None
-
-        if impedance_file and impedance_file.exists():
-            print("Using impedance file:", impedance_file)
-        else:
-            print("No impedance file provided or file not found. Using default channel info.")
-            impedance_file = None
-
-        device_type = get_or_set_device_type(animal_id)
-        print("Using device type:", device_type)
-
-        n_shank = get_n_shank(device_type)
-        print(f"Detected {n_shank} shanks from mapping.")
-
-    # Get number of random segments to generate
     n_segments_input = input("Enter number of random segments to generate (default: 10): ").strip()
     n_segments = int(n_segments_input) if n_segments_input else 10
 
-    # Optionally target a single shank
-    shank_input = input("Enter shank number(s) to screen, e.g. 5 or 5,6,7 (press Enter to screen all): ").strip()
+    shank_input = input("Enter shank number(s) to screen, e.g. 1 or 0,2 (press Enter to screen all): ").strip()
     try:
         target_shank = ([int(s) for s in re.split(r'[,\s]+', shank_input) if s]
                         if shank_input else None)
     except ValueError:
-        print(f"Invalid shank input: {shank_input!r}. Use numbers like 5 or 5,6,7.")
+        print(f"Invalid shank input: {shank_input!r}. Use numbers like 1 or 0,2.")
         return
 
-    # Get data files
     try:
-        data_files = screener.get_data_files(data_folder)
-        first_file = data_files[0]
-        print(f"Found {len(data_files)} data files. Using first file: {first_file.name}")
-    except FileNotFoundError as e:
-        print(f"Error: {e}")
-        return
-
-    # Run screening
-    try:
-        bad_channels = screener.manual_bad_ch_id(
-            animal_id, data_folder, first_file, n_shank, impedance_file, device_type,
-            n_segments, target_shank)
+        bad_channels = BadChannelScreener().manual_bad_ch_id(path, n_segments, target_shank, device)
         print(f"Screening completed. Found {len(bad_channels)} bad channels total.")
     except Exception as e:
         print(f"Error during screening: {e}")

@@ -34,7 +34,7 @@ class Sandbox:
         header = (ROOT / "catalog" / "catalog.csv").read_text().splitlines()[0]
         (self.repo / "catalog" / "catalog.csv").write_text(header + "\n")
         with (self.repo / "registry" / "animals.csv").open("a") as f:
-            f.write("r101,rat,test animal\n")
+            f.write("r101,rat,,,,test animal\n")
         with (self.repo / "registry" / "devices.csv").open("a") as f:
             f.write("gc5-1,G-chip batch 5 #1,test probe,test device\n")
         self.dest = self.tmp / "server"
@@ -275,10 +275,10 @@ class InterviewTests(unittest.TestCase):
         regs = gchip.load_registries(self.sb.repo)
         with self.assertRaises(gchip.GchipError):  # unk stands alone
             gchip.build_session([rec], regs, ["HW"], "r101", "gc5-1", "labtools-fpga",
-                                ["unk", "saline"], "x", "y", stim_unk=True)
+                                ["unk", "saline"], "x", "y", stim_unk=True, gain=1)
         with self.assertRaises(gchip.GchipError):  # one stimulation answer only
             gchip.build_session([rec], regs, ["HW"], "r101", "gc5-1", "labtools-fpga",
-                                ["unk"], "x", "y", nostim=True, stim_unk=True)
+                                ["unk"], "x", "y", nostim=True, stim_unk=True, gain=1)
 
     def test_one_run_can_have_another_system(self):
         a = self.sb.recording("hsdata_20261210_140000.dat", started="2026-12-10 14:00:00")
@@ -484,7 +484,7 @@ class InterviewTests(unittest.TestCase):
         rec = self.sb.recording("hsdata_20261210_140509.dat", started="2026-12-10 14:05:09")
         regs = gchip.load_registries(self.sb.repo)
         base = dict(people=["HW", "XR"], animal="r101", device="gc5-1", system="labtools-fpga",
-                    experiments=["none"], reference="tied", software="Lab Tools a4359c5")
+                    experiments=["none"], reference="tied", software="Lab Tools a4359c5", gain=1)
         with self.assertRaises(gchip.GchipError):                       # stimulation not answered
             gchip.build_session([rec], regs, **base)
         with self.assertRaises(gchip.GchipError):                       # new pattern, no description
@@ -503,6 +503,11 @@ class InterviewTests(unittest.TestCase):
     def test_add_takes_only_what_a_person_named(self):
         row = gchip.add_registry_row(self.sb.repo, "animal", "r102", {"species": "rat"})
         self.assertEqual(row["animal_id"], "r102")
+        self.assertEqual((row["sex"], row["dob"], row["surgery_date"]), ("", "", ""))
+        row = gchip.add_registry_row(self.sb.repo, "animal", "b9-9",
+                                     {"species": "mouse", "sex": "f", "dob": "2026-01-02",
+                                      "surgery_date": "2026-03-04"})
+        self.assertEqual(row["sex"], "f")
         self.assertIn("r102", gchip.load_registries(self.sb.repo)["animals"])
         for kind, rid, vals in (("animal", "R103", {"species": "rat"}),      # upper case
                                 ("animal", "unk", {"species": "rat"}),       # reserved
@@ -510,6 +515,9 @@ class InterviewTests(unittest.TestCase):
                                 ("animal", "r104", {}),                      # species missing
                                 ("device", "gc6-1", {"chip": "G-chip"}),     # probe missing
                                 ("animal", "r105", {"species": "rat", "colour": "white"}),
+                                ("animal", "r106", {"species": "rat", "sex": "male"}),
+                                ("animal", "r107", {"species": "rat", "dob": "10/15/26"}),
+                                ("animal", "r108", {"species": "rat", "surgery_date": "2026-02-30"}),
                                 ("probe", "x1", {})):
             with self.subTest(kind=kind, rid=rid), self.assertRaises(gchip.GchipError):
                 gchip.add_registry_row(self.sb.repo, kind, rid, vals)
@@ -530,6 +538,7 @@ class InterviewTests(unittest.TestCase):
             "n",             # run 2: no stimulation
             "none",          # experiments
             "n",             # nothing else differed
+            "0", "2",        # gain: 0 is refused, then 2
             "reference tied to ground", "Lab Tools a4359c5", "",
             "y",             # upload these?
         ])
@@ -540,16 +549,43 @@ class InterviewTests(unittest.TestCase):
         self.assertIn("_stim-p", rows[0]["name"])
         self.assertIn("_nostim_", rows[1]["name"])
         self.assertTrue(any("Confirm code" in p for p in printed))
-        self.assertTrue((self.sb.src / "20261210_r101_gc5-1.session.json").is_file())
+        spath = self.sb.src / "20261210_r101_gc5-1.session.json"
+        self.assertEqual(json.loads(spath.read_text())["gain"], 2)
         self.assertEqual(gchip.check(self.sb.repo, str(self.sb.dest)), [])
 
     def test_wizard_no_means_nothing_uploaded(self):
         self.sb.recording("fpga_rest_20261210_150000.pkt", content=b"b" * 10)
-        answers = iter(["", "HW", "1", "unk", "", "1", "none", "tied", "LT abc", "", "n"])
+        answers = iter(["", "HW", "1", "unk", "", "1", "none", "1", "tied", "LT abc", "", "n"])
         rows = gchip.upload_wizard([str(self.sb.src)], self.sb.repo, str(self.sb.dest),
                                    inp=lambda prompt: next(answers), out=lambda *_: None, git=False)
         self.assertEqual(rows, [])
         self.assertFalse(self.sb.dest.exists())
+
+    def test_gain(self):
+        rec = self.sb.recording("hsdata_20261210_140509.dat", started="2026-12-10 14:05:09")
+        regs = gchip.load_registries(self.sb.repo)
+        base = dict(people=["HW"], animal="r101", device="gc5-1", system="labtools-fpga",
+                    experiments=["none"], reference="tied", software="LT", nostim=True)
+        for bad in (None, 0, -1, 1.5, True):                            # must be asked; whole number from 1
+            with self.assertRaises(gchip.GchipError):
+                gchip.build_session([rec], regs, gain=bad, **base)
+        s = gchip.build_session([rec], regs, gain=2, **base)
+        self.assertEqual(s["gain"], 2)
+        self.assertAlmostEqual(gchip.uv_per_count(s), 0.4166 / 2)
+        self.assertIsNone(gchip.uv_per_count({"gain": {"left": 110, "right": 108}}))
+        self.assertIsNone(gchip.uv_per_count({}))                       # sessions before 20 Dec 2026
+        self.assertTrue(gchip.validate_session({**s, "gain": "2"}, regs))
+        q = [x["id"] for x in gchip.interview([rec], regs)["questions"]]
+        self.assertIn("gain", q)
+        # The files already give the gain (Lab Tools .info.json): kept as it is, not asked
+        info = rec.with_name(rec.stem + ".info.json")
+        info.write_text(json.dumps({"started": "2026-12-10 14:05:09", "gain": {"left": 110, "right": 108}}))
+        self.assertNotIn("gain", [x["id"] for x in gchip.interview([rec], regs)["questions"]])
+        s = gchip.build_session([rec], regs, **base)
+        self.assertEqual(s["gain"], {"left": 110, "right": 108})
+        self.assertEqual(gchip.validate_session(s, regs), [])
+        with self.assertRaises(gchip.GchipError):                       # and not overridden
+            gchip.build_session([rec], regs, gain=2, **base)
 
     def test_skill_installs_with_repo_path(self):
         home = self.sb.tmp / "home"
