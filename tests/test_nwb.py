@@ -149,6 +149,44 @@ class NwbTests(unittest.TestCase):
         with h5py.File(out) as h:  # no probe map for this chip: recording order
             self.assertEqual(h["scratch/column_hw_channel"][()].tolist(), list(range(512)))
 
+    def test_load_dio(self):
+        """On/off changes at their true sample after lost packets, DIO byte found from the header."""
+        head = HEADER.replace(  # listed out of packet order: the DIO byte is the second device byte
+            b'<Device numBytes="2"/>',
+            b'<Device name="Controller_DIO" numBytes="1" packetOrderPreference="20">'
+            b'<Channel bit="0" dataType="digital" id="Controller_Din1" startByte="0"/>'
+            b'<Channel bit="2" dataType="digital" id="Controller_Din3" startByte="0"/></Device>'
+            b'<Device name="Other" numBytes="1" packetOrderPreference="10"/>')
+        # lost: 60-62 (no change there), 118-122 (Din1 goes off at 120), 300-309 (a whole Din3 pulse)
+        ts = np.array([t for t in range(400) if not (60 <= t < 63 or 118 <= t < 123 or 300 <= t < 310)])
+        src = write_rec(self.tmp / "a.rec", ts)
+        pkt = np.frombuffer(src.read_bytes()[len(HEADER):], np.uint8).reshape(len(ts), -1).copy()
+        din1 = (ts >= 50) & (ts < 120)
+        din3 = ((ts >= 200) & (ts < 210)) | ((ts >= 302) & (ts < 305))
+        pkt[:, 1] = 0xFF - ts % 2  # the other device's byte must not be read
+        pkt[:, 2] = din1 * 1 + din3 * 4
+        src.write_bytes(head + pkt.tobytes())
+        out, _ = self.convert([src])
+        sample, seconds, state = nwb.load_dio(out, 1)
+        self.assertEqual((sample.tolist(), state.tolist()), ([0, 50, 123], [0, 1, 0]))
+        self.assertTrue(np.allclose(seconds, sample / 31250))
+        for line in (3, "Din3", "Controller_Din3"):
+            sample, _, state = nwb.load_dio(out, line)
+            self.assertEqual((sample.tolist(), state.tolist()), ([0, 200, 210], [0, 1, 0]))
+        with self.assertRaisesRegex(nwb.ConversionError, "Controller_Din1, Controller_Din3"):
+            nwb.load_dio(out, 2)
+
+    def test_load_dio_refuses_other_files(self):
+        src = write_dat(self.tmp / "hsdata_20261210_140509.dat", range(0, 50))
+        out, _ = self.convert([src], name="20261210-140509_r101_gc5-1_nostim_none_labtools-fpga_r01",
+                              session={"people": ["HW"], "device": "gc5-1"})
+        with self.assertRaisesRegex(nwb.ConversionError, "not a Trodes"):
+            nwb.load_dio(out, 1)
+        other = self.tmp / "sh0.nwb"
+        h5py.File(other, "w").close()
+        with self.assertRaisesRegex(nwb.ConversionError, "no DIO"):
+            nwb.load_dio(other, 1)
+
     def test_old_nwb_still_verifies(self):
         old = subprocess.run(["git", "show", "2a12467:tools/nwb.py"], cwd=REPO, capture_output=True, text=True)
         if old.returncode:

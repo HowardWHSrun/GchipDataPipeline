@@ -46,6 +46,24 @@ python sorting/recording/MsSorting.py      # reads MsSortingFiles.local.json
   µV per count = 0.4166 / the session's gain when a `*.session.json` is next to the file (else the
   header's 0.4166). Dropped packets are not filled: after one, samples are early. Sort the NWB.
 
+## Digital inputs (DIO)
+
+NWBs that `tools/nwb.py` made from a Trodes `.rec` hold the Din lines, so no Trodes export is needed:
+
+```python
+import sys; sys.path.insert(0, "tools")
+from nwb import load_dio
+
+sample, seconds, state = load_dio("recording.nwb", 3)   # Din3; first entry = state at the start
+on_times = seconds[1:][state[1:] == 1]
+```
+
+- `sample` is the NWB sample, so it lines up with spike times, filled gaps included. A change inside a
+  gap is at the first recorded packet after it; a pulse that starts and ends inside one gap is lost.
+- Checked on B4-NR3 20261120 (33 min, no lost packets): read this way from the `.rec`, all 3,200 changes
+  on each of Din3, Din5 and Din6 had the same timestamp and state as the Trodes export.
+- Older shank NWBs and Lab Tools `.dat` recordings have no Din lines.
+
 ## Sorting
 
 Copy `recording/MsSortingFiles.example.json` to `MsSortingFiles.local.json` next to it.

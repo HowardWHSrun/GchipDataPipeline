@@ -20,6 +20,7 @@ per-shank NWBs of the old preprocessing/rec2nwb/rec2nwb_interp.py. One file hold
 - ``acquisition/packet_prefix``: the bytes in front of the samples, one row per NWB sample.
   A filled row repeats the packet before it with the timestamp counted on, so the Trodes
   timestamp of sample i is always ``prefix[i, -4:]`` read as little-endian uint32.
+  The Trodes digital inputs (DIO) are in it too; ``load_dio`` gives a line's on/off times.
 - The original files can still be rebuilt byte for byte: leave out the filled samples, put
   the columns back in recording order, and add each file's header and trailing bytes
   (``scratch/original_header``, ``scratch/original_trailing_bytes``; ``_1``, ``_2``, ...
@@ -571,6 +572,54 @@ def verify(nwb_path: Path, expect_sha1: str | None = None) -> dict:
     if len(parts) > 1:
         out["parts"] = results
     return out
+
+
+# ---------------------------------------------------------------- digital inputs (DIO)
+
+def dio_lines(header: bytes) -> dict:
+    """{line id, e.g. "Controller_Din1": (byte in the packet prefix, bit)} from a .rec header."""
+    end = header.index(b"</Configuration>") + len(b"</Configuration>")
+    hw = ET.fromstring(header[:end].decode("utf8")).find("HardwareConfiguration")
+    lines, at = {}, 1  # byte 0 is the sync byte; the devices follow in packetOrderPreference order
+    for dev in sorted(hw.findall("Device"), key=lambda d: float(d.attrib.get("packetOrderPreference", 0))):
+        for ch in dev.findall("Channel"):
+            if ch.attrib.get("dataType") == "digital":
+                lines[ch.attrib["id"]] = (at + int(ch.attrib["startByte"]), int(ch.attrib["bit"]))
+        at += int(dev.attrib.get("numBytes", 0))
+    return lines
+
+
+def load_dio(nwb_path: Path, line) -> tuple:
+    """On/off changes of one Trodes digital input, from an NWB made by this file.
+
+    line: a number (3 = Din3) or the line's id in the .rec header ("Controller_Din3").
+    Returns (sample, seconds, state), one entry per change; the first entry is the state at the
+    start of the recording. sample is the NWB sample, so it lines up with spike times; seconds =
+    sample / rate. A change inside a filled gap is at the first recorded packet after the gap.
+
+        sample, seconds, state = load_dio("x.nwb", 3)
+        on_times = seconds[1:][state[1:] == 1]
+    """
+    with h5py.File(nwb_path, "r") as h:
+        if "gchip_original" not in h.attrs or "acquisition/packet_prefix" not in h:
+            raise ConversionError(f"{Path(nwb_path).name}: not made by tools/nwb.py; it holds no DIO")
+        if json.loads(h.attrs["gchip_original"])["kind"] != "rec":
+            raise ConversionError(f"{Path(nwb_path).name}: not a Trodes recording; only those have Din lines")
+        lines = dio_lines(h["scratch/original_header"][()].tobytes())
+        want = f"Din{line}" if isinstance(line, (int, np.integer)) else line
+        found = [k for k in lines if k == want or k.endswith("_" + want)]
+        if len(found) != 1:
+            raise ConversionError(f"{Path(nwb_path).name}: {want} matches {found or 'no line'}; "
+                                  f"the lines are {', '.join(lines) or 'none'}")
+        at, bit = lines[found[0]]
+        pp = h["acquisition/packet_prefix/data"]
+        rate = float(h["acquisition/packet_prefix/starting_time"].attrs["rate"])
+        n, step = pp.shape[0], 2**20
+        level = np.empty(n, np.uint8)
+        for i in range(0, n, step):
+            level[i:i + step] = (pp[i:i + step, at] >> bit) & 1
+    sample = np.concatenate([[0], np.flatnonzero(level[1:] != level[:-1]) + 1]) if n else np.empty(0, np.int64)
+    return sample, sample / rate, level[sample]
 
 
 def main(argv=None):
