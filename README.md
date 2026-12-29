@@ -7,7 +7,7 @@
 - **What the probe records.** A G-chip probe records 512 contacts on 4 shanks, 31,250 times a second. A neuron near the probe shows up as a short dip, a *spike*, on a few neighbouring contacts.
 - **What the pipeline does.** It names and stores every recording, removes bad channels, and sorts the spikes into neurons. Then it checks each neuron, so a person only has to look at the few unclear ones.
 - **Store:** working now (`tools/gchip.py`).
-- **Clean and sort:** Xiaorong's code, in [`preprocessing/`](preprocessing/README.md).
+- **Clean and sort:** Xiaorong's code, in [`sorting/`](sorting/README.md).
 - **Curate:** [pipeline V1](analysis/README.md), a proposal tested on 14 Dec 2026.
 
 ## What each step does
@@ -21,7 +21,7 @@
 </tr>
 <tr>
 <td valign="top"><img src="docs/step_bad_channels.svg" width="420" alt="A shank with ok, dead and shorted contacts"><br>
-<b>Bad-channel check.</b> Finds contacts that are dead (flat), shorted together (the same signal twice) or noisy, and shanks that never went into the brain. Left in, they hide spikes or count them twice.<br><sub>Status: Xiaorong's screen in <code>preprocessing/</code>; an automatic version was tested and is still to build</sub></td>
+<b>Bad-channel check.</b> Finds contacts that are dead (flat), shorted together (the same signal twice) or noisy, and shanks that never went into the brain. Left in, they hide spikes or count them twice.<br><sub>Status: Xiaorong's screen, <code>tools/screen_bad_ch.py</code>; an automatic version was tested and is still to build</sub></td>
 <td valign="top"><img src="docs/step_sort.svg" width="420" alt="Spikes on one channel grouped into three units by shape"><br>
 <b>Sort.</b> Cleans the signal (artifact repair, common reference, 300–6000 Hz filter). Then it groups every spike by its shape and by where on the probe it is biggest. Each group is a <i>unit</i>; ideally one unit is one neuron.<br><sub>Status: Xiaorong's <code>MsSorting.py</code> with MountainSort 5</sub></td>
 </tr>
@@ -114,7 +114,8 @@ registry/*.csv            the only allowed animals, devices, experiments, system
 stim_patterns/            every stimulation pattern ever sent, named by its content hash
 catalog/catalog.csv       one row per uploaded recording
 templates/                a blank session.json
-preprocessing/            Xiaorong's conversion, bad-channel screen and sorting code
+tools/screen_bad_ch.py    Xiaorong's interactive bad-channel screen
+sorting/                  Xiaorong's sorting code
 analysis/                 sorting and curation pipeline V1 (proposal), curation rules, accuracy test
 docs/                     the front-page pictures (python3 docs/make_figures.py redraws them)
 ```

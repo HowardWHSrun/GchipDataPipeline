@@ -21,7 +21,7 @@ On a real recording nobody knows which spikes belong to which neuron, so a sort 
    - spike sizes 40–200 µV, firing 2–15 Hz;
    - SpikeInterface `generate_hybrid_recording`, seed 7.
 3. **Run the lab's pipeline unchanged:**
-   - **Sort:** Xiaorong's [`MsSorting.py`](../../preprocessing/sorting/recording/MsSorting.py) with the settings of `MsSortingFiles.example.json`. It does artifact repair, median reference, 300–6000 Hz filtering and whitening, then MountainSort 5 scheme 2. The only addition is a fixed seed.
+   - **Sort:** Xiaorong's [`MsSorting.py`](../../sorting/recording/MsSorting.py) with the settings of `MsSortingFiles.example.json`. It does artifact repair, median reference, 300–6000 Hz filtering and whitening, then MountainSort 5 scheme 2. The only addition is a fixed seed.
    - **Clean-up:** tripleatom's [`curation_lazy.py`](https://github.com/tripleatom/SpikeSorting/blob/main/curation/curation_lazy.py), in two parts:
      - SUA / MUA / Noise labels;
      - its merge of split units (Wu et al. limits), on the SUA and MUA units.
@@ -72,12 +72,12 @@ The scripts for these are not in this repository yet; only the results are summa
 - The made-up neurons are clean copies of one shape each, which is easier than real neurons.
 - The probe map is not yet checked on the hardware. The made-up neurons follow the map, so this test can't catch a wrong map.
 
-## Note for `preprocessing/`
+## Note for `sorting/`
 
 With SpikeInterface 0.101, the waveform step crashed when run with several jobs. Each worker rebuilds the artifact-repair recording and asks for `sorting.__version__`, which the package doesn't define.
 
-- The test sets a label in its own process and runs with one job; nothing in `preprocessing/` was changed.
-- A one-line `__version__` in `preprocessing/sorting/__init__.py` would fix it.
+- The test sets a label in its own process and runs with one job; nothing in `sorting/` was changed.
+- A one-line `__version__` in `sorting/__init__.py` would fix it.
 
 ## Run it again
 

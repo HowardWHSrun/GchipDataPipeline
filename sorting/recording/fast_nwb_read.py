@@ -4,7 +4,7 @@ h5py decompresses one chunk at a time under a global lock, so reading 100 s of a
 32-channel shank costs ~1.2 s no matter how many threads ask.  This module reads
 the compressed chunks straight from the file and inflates them in a thread pool
 (zlib releases the GIL).  The bytes returned are exactly the ones h5py returns -
-same filter (deflate), same values, same dtype - only faster.
+same filters (deflate, optionally after byte shuffle), same values, same dtype - only faster.
 
 Usage
 -----
@@ -25,6 +25,7 @@ from typing import Optional
 import numpy as np
 
 _H5Z_FILTER_DEFLATE = 1
+_H5Z_FILTER_SHUFFLE = 2
 _POOL: Optional[ThreadPoolExecutor] = None
 _POOL_LOCK = threading.Lock()
 
@@ -40,7 +41,7 @@ def _pool(n_threads: int) -> ThreadPoolExecutor:
 class ParallelChunkedDataset:
     """Drop-in stand-in for a 2-D chunked h5py dataset (read-only ``ds[a:b, channels]``)."""
 
-    def __init__(self, dset, n_threads: Optional[int] = None):
+    def __init__(self, dset, n_threads: Optional[int] = None, allow_shuffle: bool = False):
         import h5py
         if not isinstance(dset, h5py.Dataset):
             raise TypeError('not an h5py dataset')
@@ -50,8 +51,13 @@ class ParallelChunkedDataset:
             raise ValueError(f'unsupported dtype {dset.dtype}')
         plist = dset.id.get_create_plist()
         filters = [plist.get_filter(i)[0] for i in range(plist.get_nfilters())]
-        if filters not in ([], [_H5Z_FILTER_DEFLATE]):
+        if filters not in ([], [_H5Z_FILTER_DEFLATE], [_H5Z_FILTER_SHUFFLE, _H5Z_FILTER_DEFLATE]):
             raise ValueError(f'unsupported HDF5 filter pipeline {filters}')
+        if _H5Z_FILTER_SHUFFLE in filters and not allow_shuffle:
+            # Measured on a tools/nwb.py file (chunks 2048 x 128, shuffle + gzip 4): 60 s of a
+            # shank took 2.1 s here against 1.4 s with h5py; un-shuffling in numpy costs more
+            # than the threads save. h5py reads these.
+            raise ValueError('byte-shuffled data: h5py is faster')
         if dset.file.driver not in (None, 'sec2', 'windows', 'stdio'):
             raise ValueError(f'unsupported HDF5 driver {dset.file.driver}')
 
@@ -60,7 +66,7 @@ class ParallelChunkedDataset:
         self.ndim = 2
         self.dtype = dset.dtype
         self.chunks = dset.chunks
-        self._compressed = bool(filters)
+        self._filters = filters
         self._path = dset.file.filename
         self._fill = dset.fillvalue
         self._n_threads = int(n_threads or min(16, os.cpu_count() or 4))
@@ -70,13 +76,13 @@ class ParallelChunkedDataset:
         nt, nc = -(-self.shape[0] // ct), -(-self.shape[1] // cc)
         self._off = np.full((nt, nc), -1, dtype=np.int64)
         self._size = np.zeros((nt, nc), dtype=np.int64)
-        self._raw = np.zeros((nt, nc), dtype=bool)        # chunk stored with the filter skipped
+        self._mask = np.zeros((nt, nc), dtype=np.int64)   # bit k set: filter k skipped for this chunk
 
         def visit(info):
             i, j = info.chunk_offset[0] // ct, info.chunk_offset[1] // cc
             self._off[i, j] = info.byte_offset
             self._size[i, j] = info.size
-            self._raw[i, j] = bool(info.filter_mask & 1)
+            self._mask[i, j] = info.filter_mask
 
         dset.id.chunk_iter(visit)
 
@@ -128,8 +134,15 @@ class ParallelChunkedDataset:
         fh = self._fh()
         fh.seek(int(off))
         buf = fh.read(int(self._size[i, j]))
-        if self._compressed and not self._raw[i, j]:
-            buf = zlib.decompress(buf)
+        mask = int(self._mask[i, j])
+        for k in reversed(range(len(self._filters))):        # undo the filters, last first
+            if mask >> k & 1:
+                continue
+            if self._filters[k] == _H5Z_FILTER_DEFLATE:
+                buf = zlib.decompress(buf)
+            else:                                              # shuffle: byte planes -> values
+                size = self.dtype.itemsize
+                buf = np.frombuffer(buf, np.uint8).reshape(size, -1).T.tobytes()
         return np.frombuffer(buf, dtype=self.dtype).reshape(self.chunks)
 
     def _read(self, a: int, b: int, cols: np.ndarray) -> np.ndarray:

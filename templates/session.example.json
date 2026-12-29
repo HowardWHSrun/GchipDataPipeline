@@ -11,10 +11,7 @@
     "codes from registry/experiments.csv, or none"
   ],
   "reference": "how reference and ground were wired",
-  "gain": {
-    "left": null,
-    "right": null
-  },
+  "gain": 1,
   "firmware": "FPGA design ID, MCU firmware or Trodes hardware version",
   "software": "Lab Tools commit or Trodes version",
   "stimulation": null,

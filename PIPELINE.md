@@ -11,7 +11,7 @@ Everyone runs the same steps in the same order. Steps 1–5 happen for every rec
 
 | Step | Who | What happens | Command or tool | Status |
 |---|---|---|---|---|
-| 1 Plan | person | Know the answers the upload will ask: people, animal, device, reference wiring, stimulation pattern file, other experiments. | the questions: `gchip.py ask` | ready |
+| 1 Plan | person | Know the answers the upload will ask: people, animal, device, gain, reference wiring, stimulation pattern file, other experiments. | the questions: `gchip.py ask` | ready |
 | 2 Record | person | Record with Trodes or Lab Tools. Any file name is fine here; keep the `.info.json` / `.events.json` Lab Tools writes next to the recording. | Trodes, Lab Tools | ready |
 | 3 Upload | agent or person | Same day. The upload interview: find the files, ask the questions, write the session file, show the new names, upload after a yes (copy, SHA-256 check, `.meta.json`, catalog row). | `gchip.py upload` or the agent steps in AGENTS.md | ready |
 | 4 Check | agent | Whole tree and catalog follow the rules; commit and push the catalog. | `gchip.py check --dest …` | ready |
@@ -29,7 +29,7 @@ Step 3 by an agent (each command's output tells it the next step):
 python3 tools/gchip.py find ~/LabTools_recordings
 python3 tools/gchip.py ask FILES...                       # questions for the person
 python3 tools/gchip.py session FILES... --people HW,XR --animal r101 --device gc5-1 --system labtools-fpga \
-  --experiments none --reference "..." --software "..." --nostim
+  --experiments none --gain 1 --reference "..." --software "..." --nostim
 python3 tools/gchip.py name   FILES... --session S --dest D   # list + confirm code: show it, ask
 python3 tools/gchip.py ingest FILES... --session S --dest D --confirm CODE
 python3 tools/gchip.py check --dest D
@@ -39,7 +39,14 @@ Old data from Box or Drive: copy it as received into `incoming/<date>_<source>/`
 
 An original already in `raw/` becomes NWB with `gchip.py to-nwb <raw path>` (shows the plan and a code; run again with `--confirm <code>` after a person says yes). It rebuilds the original from the NWB, checks it against the catalog's SHA-256, then moves the original back to `incoming/` (where it was staged, else `incoming/<date>_raw_originals/`). Nothing is deleted.
 
-Shank NWBs in place of the recording (one recording per command; the `.rec` stays on the recording computer, its SHA-256 goes in the `.meta.json`):
+The NWB (`tools/nwb.py`, 20 Dec 2026 on) is one file per recording: its `.partN` files joined, dropped packets filled (PCHIP, listed in `invalid_times`), channels stored shank by shank so one shank reads like a file of its own, µV per count = 0.4166 / the session's gain, and the original rebuilds byte for byte. `ingest --nwb` makes it; to make one for local work without uploading:
+
+```bash
+python tools/nwb.py convert REC [REC.part2 ...] OUT.nwb --session <session>.session.json
+python tools/nwb.py verify OUT.nwb
+```
+
+Shank NWBs in place of the recording (older route, from the removed `rec2nwb_interp.py`; one recording per command; the `.rec` stays on the recording computer, its SHA-256 goes in the `.meta.json`):
 
 ```bash
 python3 tools/gchip.py name   REC --session S --shank-nwb ...sh0.nwb ...sh1.nwb ...sh2.nwb ...sh3.nwb \
@@ -59,7 +66,7 @@ The sorting and curation steps are planned in [analysis/README.md](analysis/READ
 |---|---|---|
 | `filter` | Channel map; remove the shared signal per shank; band-pass with a linear-phase FIR (257 taps, as in Lab Tools). Never a forward-only IIR filter: it halves spike depth. | exists in Lab Tools, to be wired here |
 | `detect` | Threshold = k × noise per channel, lowest point within 0.5 ms. | exists in Lab Tools (`.spikes`), to be wired here |
-| `sort` | MountainSort 5 per shank: Xiaorong's `preprocessing/sorting/recording/MsSorting.py`, unchanged, with a fixed seed. 18 of 24 made-up neurons found in the [14 Dec accuracy test](analysis/accuracy_test_2026-12-14/README.md). | in `preprocessing/`, to be wired to the stored NWB |
+| `sort` | MountainSort 5 per shank: Xiaorong's `sorting/recording/MsSorting.py`, unchanged, with a fixed seed. 18 of 24 made-up neurons found in the [14 Dec accuracy test](analysis/accuracy_test_2026-12-14/README.md). | in `sorting/`, to be wired to the stored NWB |
 | `curate` | Merge split units (`x_contaminations`), label SUA / MUA / Noise by [the written rules](analysis/CURATION_RULES.md), AI check of unclear units, one-page sign-off by a person. The channel map's physical layout is not yet proven on hardware: do not treat map neighbours as real neighbours. | proposal ([pipeline V1](analysis/README.md)) |
 
 ## Stimulation branch: responses

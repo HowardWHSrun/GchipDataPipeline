@@ -292,7 +292,7 @@ def overview():
     W, H, X0, BW, GAP, BY, BH = 940, 160, 21, 100, 14, 52, 54
     steps = [("Record", "512 channels"), ("Upload", "name + NWB"), ("Bad channels", "find and drop"), ("Sort", "spikes → units"),
              ("Merge", "join split units"), ("Label", "SUA / MUA / Noise"), ("AI check", "unclear units"), ("Sign off", "one page")]
-    groups = [(0, 1, "Store", "working", "#ffffff", INK, INK), (2, 3, "Clean and sort", "Xiaorong's code, preprocessing/", "#ececec", "#333333", "#ececec"),
+    groups = [(0, 1, "Store", "working", "#ffffff", INK, INK), (2, 3, "Clean and sort", "Xiaorong's code, sorting/", "#ececec", "#333333", "#ececec"),
               (4, 7, "Curate", "proposal, tested 14 Dec 2026", BLUE, "#ffffff", BLUE)]
     b = []
     for i, (name, sub) in enumerate(steps):

@@ -1,9 +1,11 @@
 import sys as _sys
 from pathlib import Path as _Path
-_PRE = str(_Path(__file__).resolve().parents[2])  # preprocessing/
-if _PRE not in _sys.path:
-    _sys.path.insert(0, _PRE)
-from rec2nwb.utils.nwb_recording import read_nwb_recording
+_REPO = _Path(__file__).resolve().parents[2]
+for _p in (str(_REPO / "tools"), str(_REPO)):  # gchip_io, local_config; the sorting package
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
+from gchip_io import (shank_recordings, nwb_identity, load_bad_ch, bad_channel_file,
+                    drop_bad_channels)
 import os
 import sys
 import time
@@ -21,7 +23,6 @@ import spikeinterface.preprocessing as sp
 import spikeinterface.widgets as sw
 import mountainsort5 as ms5
 from sorting.recording.Timer import Timer
-from rec2nwb.utils.preproc_func import parse_session_info
 
 from sorting.recording.artifact_utils import (detect_artifacts_recording,
                                           LazyArtifactRepairRecording)
@@ -477,48 +478,46 @@ def _compute_metrics(sorting_analyzer, sort_out_folder, n_jobs=1):
         traceback.print_exc()
 
 
-def main(rec_folder=None, sorter_params=None, shanks=None, animal_id="", sortout=None,
-         remove_artifacts=True, n_jobs=1, direct_sort=False, device_type=None,
-         impedance_path=None, source_format=None):
+def _code_version() -> str:
+    """Git commit of this repository, with "+uncommitted" when files differ from it."""
+    import subprocess
+    repo = Path(__file__).resolve().parents[2]
+    try:
+        head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=repo, capture_output=True,
+                              text=True, check=True).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=repo,
+                               capture_output=True, text=True).stdout.strip()
+        return head + ("+uncommitted" if dirty else "")
+    except Exception:
+        return "unknown"
+
+
+def main(nwb=None, sorter_params=None, shanks=None, animal_id=None, sortout=None,
+         remove_artifacts=True, n_jobs=1):
     """
-    Main spike sorting function.
+    Sort one recording, shank by shank.
 
     Parameters
     ----------
-    rec_folder : str or Path
-        Path to recording folder
+    nwb : str or Path
+        The recording's NWB, made by tools/nwb.py (one file, all shanks), or an older folder
+        of per-shank ``...sh<N>.nwb`` files.
     sorter_params : dict
-        Dictionary containing sorting parameters
-    shanks : list
-        List of shank indices to process
-    animal_id : str
-        Animal identifier
+        Sorting parameters (MsSortingFiles.example.json).
+    shanks : list or None
+        Shanks to sort; None = every shank in the file.
+    animal_id : str or None
+        Animal folder under sortout; default: the animal in the pipeline name.
     sortout : str or Path
-        Output folder for sorting results.
+        Output folder: results go to <sortout>/<animal>/<recording name>/shank<N>/.
     remove_artifacts : bool
-        Whether to run artifact detection and repair (default True)
+        Whether to run artifact detection and repair (default True).
     n_jobs : int
-        Number of parallel workers for metrics computation
-    direct_sort : bool
-        If True, build the per-shank recording directly from .rec files
-        (no NWB step). If False (default), read the existing per-shank NWB.
-    device_type : str, optional
-        Probe mapping CSV stem under rec2nwb/utils/mapping/ (e.g. "8shank32").
-        Only used when direct_sort=True. If omitted, falls back to looking
-        up animal_id in rec2nwb/utils/device_types.json.
-    impedance_path : str or Path, optional
-        Optional impedance CSV (only honoured when direct_sort=True). For Intan it
-        supplies channel IDs via its 'Channel Name' column; if omitted, Intan
-        channels are selected by native position (no impedance file needed).
-    source_format : str, optional
-        Recording format for direct sort: "spikegadgets" (.rec) or "intan"
-        (.rhd/.rhs). Only used when direct_sort=True. If omitted, inferred from
-        device_type (names ending in "intan" -> "intan", else "spikegadgets").
-    """
-    # Default parameters if none provided
-    if shanks is None:
-        shanks = [0]
+        Number of parallel workers for metrics computation.
 
+    Channels listed in bad_channels.txt next to the NWB (or in the shank-NWB folder) are
+    left out. Older shank NWBs already left them out when they were made.
+    """
     if sorter_params is None:
         sorter_params = {
             "scheme": "1",
@@ -528,79 +527,34 @@ def main(rec_folder=None, sorter_params=None, shanks=None, animal_id="", sortout
             "npca_per_channel": 3,
             "npca_per_subdivision": 10
         }
-
+    # A console or redirected stdout on Windows (cp1252) cannot print every character the
+    # log uses (e.g. the arrow in "Saved cache"); print a replacement instead of failing.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     if sortout is None:
         raise ValueError("sortout must be provided (set 'sortout' in the JSON config)")
-    sortout = Path(sortout)
+    if nwb is None:
+        raise ValueError("nwb must be provided: the recording's .nwb (or a folder of shank NWBs)")
+    nwb = Path(nwb)
+    ident = nwb_identity(nwb)
+    animal_id = animal_id or ident["animal"]
+    name = ident["name"]
+    recs = shank_recordings(nwb, shanks)
+    if shanks is not None and sorted(recs) != sorted(shanks):
+        missing = sorted(set(shanks) - set(recs))
+        print(f"Shank(s) {missing} not in {nwb.name}")
+    bad_ch_ids = load_bad_ch(bad_channel_file(nwb))
+    print(f"\n[INPUT] {nwb}  ({ident['kind']}), shanks {sorted(recs)}, "
+          f"{len(bad_ch_ids)} bad channel(s) listed")
 
-    if rec_folder is None:
-        raise ValueError("rec_folder must be provided")
-
-    rec_folder = Path(rec_folder)
-    _, session_id, folder_name = parse_session_info(str(rec_folder))
-
-    # --- Direct-sort prep (only when enabled) ---
-    if direct_sort:
-        from rec2nwb.utils.direct_recording import (build_sortable_recording,
-                                              build_sortable_recording_intan)
-        from rec2nwb.utils.file_io import load_bad_ch
-        if device_type is None:
-            # Fall back to the persisted animal_id → device_type map.
-            dt_map_path = Path(__file__).resolve().parents[2] / "rec2nwb" / "utils" / "device_types.json"
-            if dt_map_path.exists():
-                with open(dt_map_path, "r") as _f:
-                    _dt_map = json.load(_f)
-                device_type = _dt_map.get(animal_id)
-            if device_type is None:
-                raise ValueError(
-                    f"device_type not provided and animal_id={animal_id!r} not found in "
-                    f"{dt_map_path}. Add the entry or set 'device_type' in the JSON config."
-                )
-            print(f"[direct_sort] device_type for {animal_id!r} resolved from "
-                  f"device_types.json -> {device_type}")
-        bad_ch_ids = load_bad_ch(rec_folder / "bad_channels.txt")
-        impedance_path_obj = Path(impedance_path) if impedance_path else None
-        # Resolve recording format: explicit override, else infer from device_type.
-        if source_format is None:
-            source_format = 'intan' if str(device_type).endswith('intan') else 'spikegadgets'
-        source_format = str(source_format).lower()
-        if source_format not in ('spikegadgets', 'intan'):
-            raise ValueError(
-                f"source_format must be 'spikegadgets' or 'intan', got {source_format!r}")
-        print(f"\n[MODE] direct_sort=True  device_type={device_type}  "
-              f"source_format={source_format}")
-    else:
-        print("\n[MODE] direct_sort=False (reading per-shank NWB)")
-
-    failed = []
-    for shank in shanks:
-        out_folder = Path(sortout) / animal_id / \
-            f"{animal_id}_{session_id}" / f"shank{shank}"
+    failed = sorted(set(shanks or []) - set(recs))
+    for shank, rec in recs.items():
+        out_folder = Path(sortout) / animal_id / name / f"shank{shank}"
         out_folder.mkdir(parents=True, exist_ok=True)
-
-        if direct_sort:
-            builder = (build_sortable_recording_intan if source_format == 'intan'
-                       else build_sortable_recording)
-            try:
-                rec = builder(
-                    data_folder=rec_folder,
-                    shank=shank,
-                    device_type=device_type,
-                    impedance_path=impedance_path_obj,
-                    bad_ch_ids=bad_ch_ids,
-                )
-            except Exception as e:
-                print(f"{builder.__name__} failed for shank {shank}: {e}")
-                traceback.print_exc()
-                failed.append(shank)
-                continue
-        else:
-            nwb_folder = rec_folder / f"{folder_name}sh{shank}.nwb"
-            if not nwb_folder.exists():
-                print(f"NWB file not found: {nwb_folder}")
-                failed.append(shank)
-                continue
-            rec = read_nwb_recording(str(nwb_folder))
+        n_all = rec.get_num_channels()
+        rec = drop_bad_channels(rec, bad_ch_ids)
+        dropped = sorted(set(map(str, bad_ch_ids)) & set(map(str, recs[shank].get_channel_ids())), key=int)
 
         # Create the timestamped results folder up front so the whole run
         # (sorting + metrics) can be logged into it.
@@ -609,6 +563,14 @@ def main(rec_folder=None, sorter_params=None, shanks=None, animal_id="", sortout
         sort_out_folder = out_folder / f"sorting_results_{current_time}_scheme{scheme}"
         sort_out_folder.mkdir(parents=True, exist_ok=True)
 
+        (sort_out_folder / "run_info.json").write_text(json.dumps({
+            "input": str(nwb), "input_kind": ident["kind"], "shank": shank,
+            "channels": n_all, "bad_channels_left_out": dropped,
+            "bad_channel_file": str(bad_channel_file(nwb)) if bad_ch_ids else None,
+            "remove_artifacts": remove_artifacts, "code": _code_version(),
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }, indent=1))
+
         with _log_to_file(sort_out_folder / "sorting_log.txt"):
             try:
                 sorting_analyzer, sort_out_folder = _sort_shank(
@@ -616,7 +578,7 @@ def main(rec_folder=None, sorter_params=None, shanks=None, animal_id="", sortout
                     out_folder=out_folder,
                     sort_out_folder=sort_out_folder,
                     sorter_params=sorter_params,
-                    folder_name=folder_name,
+                    folder_name=name,
                     shank=shank,
                     remove_artifacts=remove_artifacts,
                 )
@@ -630,57 +592,35 @@ def main(rec_folder=None, sorter_params=None, shanks=None, animal_id="", sortout
                 _compute_metrics(sorting_analyzer, sort_out_folder, n_jobs)
 
     if failed:
-        # Callers (pipeline_runner -> process_animal) judge a stage by its exit
-        # code; a swallowed failure would let the raw traces be archived away.
+        # Callers judge a stage by its exit code; a swallowed failure would hide it.
         raise RuntimeError(f"sorting failed for shank(s) {failed}")
     print("\nAll shanks complete.")
 
 
 def process_from_json(json_file="MsSortingFiles.local.json"):
-    """Read JSON configuration and process recordings.
+    """Read JSON configuration and sort each recording.
 
-    JSON format:
+    JSON format (MsSortingFiles.example.json):
     {
-        "sortout": "/path/to/output",
+        "sortout": "/path/to/output",      # default: "sortout" in config.local.json
         "sorter_params": {...},
-        "direct_sort": false,        # optional global default (default False)
+        "n_jobs": 8,
         "recordings": [
             {
-                "path": "/path/to/folder",
-                "shanks": [0, 1],
-                "animal_id": "M001",
-                "direct_sort": true,        # optional per-recording override
-                "device_type": "8shank32",  # optional; auto-looked up from
-                                            # rec2nwb/utils/device_types.json by
-                                            # animal_id if omitted
-                "source_format": "intan",   # optional; "spikegadgets" or "intan".
-                                            # Inferred from device_type if omitted.
-                "impedance_path": null      # optional (intan selects by native
-                                            # position when omitted)
+                "path": "/path/to/<pipeline name>.nwb",   # or an old folder of shank NWBs
+                "shanks": [0, 1],            # optional; default every shank
+                "animal_id": "v2-2",         # optional; default the animal in the name
+                "remove_artifacts": true,    # optional (default true)
+                "sorter_params": {...}       # optional per-recording override
             }
         ]
     }
-
-    direct_sort=False (default): reads pre-built per-shank NWB files.
-    direct_sort=True: builds the per-shank recording directly from raw files
-    (skips NWB write):
-      - source_format="spikegadgets" (.rec) ->
-        rec2nwb.utils.direct_recording.build_sortable_recording
-      - source_format="intan" (.rhd/.rhs) ->
-        rec2nwb.utils.direct_recording.build_sortable_recording_intan
-    ``source_format`` may be set globally or per-recording; if omitted it is
-    inferred from device_type (names ending in "intan" -> intan).
     """
-
-    # Get the directory where this script is located
     script_dir = Path(__file__).parent
     json_path = script_dir / json_file
-
-    # Read JSON file
     with open(json_path, 'r') as f:
         config = json.load(f)
 
-    # Get sorter parameters (can be global or per-recording)
     global_sorter_params = config.get('sorter_params', None)
 
     # Choose sortout folder once for the whole run (outside shank/recording loops)
@@ -692,51 +632,28 @@ def process_from_json(json_file="MsSortingFiles.local.json"):
         raise ValueError("'sortout' is required: set it in the JSON config or in config.local.json")
 
     global_n_jobs = config.get('n_jobs', 1)
-    global_direct_sort = config.get('direct_sort', False)
-
-    # Process each recording
     for i, rec in enumerate(config['recordings'], 1):
-        animal_id = rec.get('animal_id', '')
-
-        # Use recording-specific params if available, otherwise use global
         sorter_params = rec.get('sorter_params', global_sorter_params)
-
-        rec_folder = Path(rec['path'])
-        shanks = rec['shanks']
+        nwb = Path(rec['path'])
+        shanks = rec.get('shanks')
         remove_artifacts = rec.get('remove_artifacts', True)
         n_jobs = rec.get('n_jobs', global_n_jobs)
-        direct_sort = rec.get('direct_sort', global_direct_sort)
-        device_type = rec.get('device_type')
-        impedance_path = rec.get('impedance_path')
-        source_format = rec.get('source_format', config.get('source_format'))
 
         print(f"\n{'='*60}")
-        print(f"[{i}/{len(config['recordings'])}] Processing: {rec_folder.name}")
-        print(f"  Animal ID: {animal_id}")
-        print(f"  Shanks: {shanks}")
-        print(f"  Scheme: {sorter_params.get('scheme', '1')}")
-        print(f"  Threshold: {sorter_params.get('detect_threshold', 5.5)}")
+        print(f"[{i}/{len(config['recordings'])}] Processing: {nwb.name}")
+        print(f"  Shanks: {shanks if shanks is not None else 'all'}")
+        print(f"  Scheme: {(sorter_params or {}).get('scheme', '1')}")
+        print(f"  Threshold: {(sorter_params or {}).get('detect_threshold', 5.5)}")
         print(f"  Remove artifacts: {remove_artifacts}")
         print(f"  n_jobs: {n_jobs}")
-        print(f"  direct_sort: {direct_sort}"
-              + (f" (device_type={device_type}, source_format={source_format or 'auto'})"
-                 if direct_sort else ""))
         print(f"{'='*60}")
 
         try:
-            main(rec_folder=rec_folder,
-                 sorter_params=sorter_params,
-                 shanks=shanks,
-                 animal_id=animal_id,
-                 sortout=sortout,
-                 remove_artifacts=remove_artifacts,
-                 n_jobs=n_jobs,
-                 direct_sort=direct_sort,
-                 device_type=device_type,
-                 impedance_path=impedance_path,
-                 source_format=source_format)
+            main(nwb=nwb, sorter_params=sorter_params, shanks=shanks,
+                 animal_id=rec.get('animal_id'), sortout=sortout,
+                 remove_artifacts=remove_artifacts, n_jobs=n_jobs)
         except Exception as e:
-            print(f"ERROR processing {rec_folder.name}: {e}")
+            print(f"ERROR processing {nwb.name}: {e}")
             traceback.print_exc()
             continue
 

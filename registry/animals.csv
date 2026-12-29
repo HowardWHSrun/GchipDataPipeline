@@ -1,4 +1,5 @@
-animal_id,species,notes
-none,none,bench or simulated recording; no animal
-unk,unknown,legacy recordings only: the animal was not written down
-m1015,mouse,"location: visual cortex, depth 1.7 mm; lab mouse implanted 15 Oct 2026 by Xiaorong with chip V2-B3-1 (no reference); ID given 12 Dec 2026 (Howard: lab mice; source Weinan's Oct 19 analysis notes); sex and age not written down; its 4 recordings (16 Oct to 3 Nov) carry the chip ID v2-b3-1, like every recording before 14 Dec 2026"
+animal_id,species,sex,dob,surgery_date,notes
+none,none,,,,bench or simulated recording; no animal
+unk,unknown,,,,legacy recordings only: the animal was not written down
+b3-1,mouse,m,2025-12-29,2026-10-15,"named by its chip (Xiaorong, 21 Dec 2026; was m1015, given 12 Dec 2026 by Howard from Weinan's Oct 19 analysis notes); C57BL/6J male from Jackson Laboratories, 10 weeks old on delivery 2026-03-09 (cage card, 21 Dec 2026); dob estimated as delivery minus 10 weeks (Xiaorong, 21 Dec 2026); location: visual cortex, depth 1.7 mm; implanted 15 Oct 2026 by Xiaorong with chip V2-B3-1 (no reference); its 4 recordings (16 Oct to 3 Nov) carry the chip ID v2-b3-1 as animal, like every recording before 14 Dec 2026"
+b2-2,mouse,m,2026-04-14,2026-08-28,"named by its chip (Xiaorong, 21 Dec 2026); carries chip v2-2 (folder name B2-2; old cage card Animal Id GC-V2-2); surgery 28 Aug 2026 from the surgical observation card; male, delivered 2026-06-23, 26 g on 2026-08-27 (old cage card, 21 Dec 2026); dob estimated as delivery minus 10 weeks (Xiaorong, 21 Dec 2026: 10 weeks old on delivery); strain not on either card"

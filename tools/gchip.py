@@ -108,9 +108,28 @@ SYSTEM_LABELS = (("fpga board", "labtools-fpga"), ("spikegadgets", "labtools-sg"
 ADDABLE = {"animal": "animals", "device": "devices", "experiment": "experiments",
            "system": "systems", "step": "steps"}
 RESERVED_IDS = {"none", "unk", "nostim"}
+# Registry columns a person may leave blank when adding a row (filled in later)
+OPTIONAL_COLUMNS = {"notes", "sex", "dob", "surgery_date"}
+# animals.csv: sex m/f/unk, dates YYYY-MM-DD or unk; blank = not filled in yet (XZ, 21 Dec 2026)
+ANIMAL_SEX = {"", "m", "f", "unk"}
+ANIMAL_DATE_RE = re.compile(r"^(|unk|\d{4}-\d{2}-\d{2})$")
 # Top-level folders of the destination that are never a person's upload folder
 SHARED_TOP = {"raw", "incoming", "derived"}
 UPLOAD_DIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+# G-chip in Trodes: uV per count = 0.4166 / gain, gain a whole number from 1 (XZ, 20 Dec 2026)
+UV_PER_COUNT_GAIN1 = 0.4166
+
+
+def is_chip_gain(g) -> bool:
+    """The session's gain as the person gives it: a whole number from 1."""
+    return isinstance(g, int) and not isinstance(g, bool) and g >= 1
+
+
+def uv_per_count(session: dict):
+    """uV per count from the session's gain (0.4166 / gain), or None when the session has no
+    whole-number gain (sessions written before 20 Dec 2026; Lab Tools {left, right} codes)."""
+    g = session.get("gain")
+    return UV_PER_COUNT_GAIN1 / g if is_chip_gain(g) else None
 
 
 def os_metadata(name: str) -> bool:
@@ -149,6 +168,7 @@ def check_registries(repo: Path, regs: dict) -> list:
             if i in seen:
                 errors.append(f"registry/{reg}.csv: id {i!r} appears twice")
             seen.add(i)
+    errors += check_animal_row_values(regs["animals"])
     for pid, row in regs["stim_patterns"].items():
         f = repo / row["file"]
         if not f.is_file():
@@ -157,6 +177,26 @@ def check_registries(repo: Path, regs: dict) -> list:
         sha = sha256_file(f)
         if sha != row["sha256"] or pid != "p" + sha[:6]:
             errors.append(f"registry/stim_patterns.csv: {pid}: file content does not match its id")
+    return errors
+
+
+def check_animal_row_values(animals: dict) -> list:
+    """sex m/f/unk; dob and surgery_date YYYY-MM-DD (a real date) or unk; blank allowed."""
+    errors = []
+    for aid, row in animals.items():
+        sex = (row.get("sex") or "").strip()
+        if sex not in ANIMAL_SEX:
+            errors.append(f"registry/animals.csv: {aid}: sex {sex!r} is not m, f or unk")
+        for col in ("dob", "surgery_date"):
+            v = (row.get(col) or "").strip()
+            bad = not ANIMAL_DATE_RE.match(v)
+            if not bad and v not in ("", "unk"):
+                try:
+                    dt.date.fromisoformat(v)
+                except ValueError:
+                    bad = True
+            if bad:
+                errors.append(f"registry/animals.csv: {aid}: {col} {v!r} is not YYYY-MM-DD or unk")
     return errors
 
 
@@ -186,13 +226,18 @@ def add_registry_row(repo: Path, kind: str, new_id: str, values: dict) -> dict:
     if unknown:
         raise GchipError(f"registry/{reg}.csv has no column {', '.join(sorted(unknown))}; "
                          f"columns: {', '.join(fields[1:])}")
-    missing = [c for c in fields[1:] if c != "notes" and not str(values.get(c, "")).strip()]
+    missing = [c for c in fields[1:]
+               if c not in OPTIONAL_COLUMNS and not str(values.get(c, "")).strip()]
     if missing:
         raise GchipError(f"{kind} {new_id}: ask the person for {', '.join(missing)}")
     row = {fields[0]: new_id, **{c: str(values.get(c, "")).strip() for c in fields[1:]}}
     for v in row.values():
         if "\n" in v:
             raise GchipError("one line per value")
+    if reg == "animals":
+        bad = check_animal_row_values({new_id: row})
+        if bad:
+            raise GchipError("; ".join(bad))
     append_csv(path, fields, row)
     return row
 
@@ -272,7 +317,8 @@ def session_template() -> dict:
         "system": "trodes | labtools-sg | labtools-fpga | labtools-sim",
         "experiments": ["codes from registry/experiments.csv, or none"],
         "reference": "how reference and ground were wired",
-        "gain": {"left": None, "right": None},
+        "gain": "chip gain, a whole number from 1 (uV per count = 0.4166 / gain); "
+                "Lab Tools files: the {left, right} codes their .info.json gives",
         "firmware": "FPGA design ID, MCU firmware or Trodes hardware version",
         "software": "Lab Tools commit or Trodes version",
         "stimulation": None,
@@ -320,6 +366,9 @@ def validate_session(s: dict, regs: dict) -> list:
     for field in ("reference", "software"):
         if not isinstance(s[field], str) or not s[field].strip():
             errors.append(f"session.json: {field} must say what was used (ask if unknown)")
+    g = s.get("gain")
+    if g is not None and not is_chip_gain(g) and not (isinstance(g, dict) and ("left" in g or "right" in g)):
+        errors.append("session.json: gain must be a whole number from 1 (uV per count = 0.4166 / gain)")
     stim = s["stimulation"]
     if stim is not None and stim != "unk":
         if not isinstance(stim, dict):
@@ -365,7 +414,8 @@ def upload_roots(rows: list, upload_dir: str = None) -> list:
 
 def build_session(files: list, regs: dict, people: list, animal: str, device: str, system: str,
                   experiments: list, reference: str, software: str, stim_pattern=None,
-                  stim_desc=None, nostim=False, firmware="", notes="", stim_unk=False) -> dict:
+                  stim_desc=None, nostim=False, firmware="", notes="", stim_unk=False,
+                  gain=None) -> dict:
     """Turn the person's answers into a session.json. Facts in the files fill the rest."""
     if not files:
         raise GchipError("name the recordings this session covers")
@@ -388,6 +438,16 @@ def build_session(files: list, regs: dict, people: list, animal: str, device: st
             raise GchipError(f"pattern {pid} is new: ask the person for a one-line description")
         stimulation = {"pattern_file": str(ppath), "pattern_id": pid, "description": desc}
     gains = {json.dumps(f.get("gain"), sort_keys=True) for f in facts}
+    file_gain = facts[0].get("gain") if len(gains) == 1 else None
+    if file_gain is not None:
+        if gain is not None:
+            raise GchipError(f"--gain {gain}: the files already give the gain {file_gain}; leave --gain out")
+        gain = file_gain  # what the files say is kept as it is
+    elif gain is None:
+        raise GchipError("--gain N: ask the person which chip gain was set (a whole number from 1; "
+                         "uV per count = 0.4166 / gain)")
+    elif not is_chip_gain(gain):
+        raise GchipError(f"--gain {gain}: must be a whole number from 1")
     s = {
         "schema": SESSION_SCHEMA,
         "date": f"{min(starts):%Y-%m-%d}",
@@ -397,7 +457,7 @@ def build_session(files: list, regs: dict, people: list, animal: str, device: st
         "reference": (reference or "").strip(),
         "software": (software or "").strip(),
         "firmware": (firmware or "").strip(),
-        "gain": facts[0].get("gain") if len(gains) == 1 else None,
+        "gain": gain,
         "stimulation": stimulation,
         "notes": (notes or "").strip(),
     }
@@ -959,6 +1019,8 @@ def nwb_convert(src: Path, plan: dict, session: dict, regs: dict, repo: Path,
     notes = arow.get("notes", "")
     loc = re.search(r"location:\s*([^;]+)", notes)
     meta = dict(session, session=plan["session"], animal_notes=notes, species=arow.get("species", ""),
+                sex=arow.get("sex") or "", dob=arow.get("dob") or "",
+                surgery_date=arow.get("surgery_date") or "",
                 location=loc.group(1).strip() if loc else "unknown")
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(meta, f)
@@ -1357,7 +1419,9 @@ QUESTIONS = [
     {"id": "animal", "flag": "--animal ID", "kind": "choice", "registry": "animals", "required": True,
      "ask": "Which animal? 'none' for bench or simulated data. No animal ID (old recordings): "
             "give the chip ID here and as the device.",
-     "new": "a new animal: ask for its ID and species, then gchip.py add animal ID --set species=..."},
+     "new": "a new animal: its ID is its chip name (for example b3-1); ask for species and, if known, "
+            "sex (m/f/unk), dob and surgery_date (YYYY-MM-DD), then gchip.py add animal ID "
+            "--set species=... [--set sex=... --set dob=... --set surgery_date=...]"},
     {"id": "device", "flag": "--device ID", "kind": "choice", "registry": "devices", "required": True,
      "ask": "Which chip/probe assembly?",
      "new": "a new device: ask for its ID, chip and probe, then "
@@ -1375,6 +1439,9 @@ QUESTIONS = [
     {"id": "per_run", "flag": "--for FILE nostim|stim=P.csv|exp=a+b (on name and ingest)",
      "kind": "text", "required": True, "when": "more than one file",
      "ask": "Was any run different from the rest (stimulation off, saline added, ...)? Which, and how?"},
+    {"id": "gain", "flag": "--gain N", "kind": "int", "required": True,
+     "when": "the files do not give it",
+     "ask": "Which chip gain was set? A whole number from 1; uV per count = 0.4166 / gain."},
     {"id": "reference", "flag": "--reference TEXT", "kind": "text", "required": True,
      "ask": "How were reference and ground wired?"},
     {"id": "software", "flag": "--software TEXT", "kind": "text", "required": True,
@@ -1402,6 +1469,8 @@ def interview(files: list, regs: dict, by: str = None) -> dict:
     for q in QUESTIONS:
         if q.get("when") == "more than one file" and len(facts) < 2:
             continue
+        if q["id"] == "gain" and all(f.get("gain") for f in facts):
+            continue  # the files give it (Lab Tools .info.json): kept as it is
         q = dict(q)
         if q.get("registry"):
             q["choices"] = registry_choices(regs, q["registry"])
@@ -1520,6 +1589,11 @@ def make_prompts(repo: Path, regs: dict, inp=input, out=print):
                         kind = q["id"]
                         cols = ["species"] if kind == "animal" else ["chip", "probe"]
                         vals = {c: ask(f"  {kind} {part}: {c}") for c in cols}
+                        if kind == "animal":
+                            for c, hint in (("sex", "m/f/unk"), ("dob", "YYYY-MM-DD"),
+                                            ("surgery_date", "YYYY-MM-DD")):
+                                vals[c] = ask(f"  animal {part}: {c} ({hint}; Enter if not known yet)",
+                                              "", allow_empty=True)
                         vals["notes"] = ask(f"  {kind} {part}: notes", "", allow_empty=True)
                         try:
                             add_registry_row(repo, kind, part, vals)
@@ -1587,13 +1661,21 @@ def session_interview(files: list, found: list, repo: Path, regs: dict, ask, yes
             if yes(f"  {f['name']}: different from the rest?"):
                 per_file.setdefault(f["name"], {})["experiments"] = choose(
                     q["experiments"], "+".join(experiments), multi=True)
+    gain = None
+    if "gain" in q:
+        while True:
+            g = ask(q["gain"]["ask"], str(last["gain"]) if last.get("gain") else None)
+            if g.isdigit() and int(g) >= 1:
+                gain = int(g)
+                break
+            out("  a whole number from 1, e.g. 1 or 2")
     reference = ask(q["reference"]["ask"], last.get("reference"))
     software = ask(q["software"]["ask"], last.get("software"))
     notes = ask(q["notes"]["ask"] + " (Enter to skip)", "", allow_empty=True)
 
     session = build_session(files, regs, people, animal, device, system, experiments, reference,
                             software, stim_pattern=stim_pattern, stim_desc=stim_desc,
-                            nostim=nostim and not stim_pattern, notes=notes)
+                            nostim=nostim and not stim_pattern, notes=notes, gain=gain)
     spath = default_session_path(files, session)
     if spath.exists() and json.loads(spath.read_text(encoding="utf-8")) != session:
         if not yes(f"{spath.name} already has other answers. Replace it?"):
@@ -1601,7 +1683,8 @@ def session_interview(files: list, found: list, repo: Path, regs: dict, ask, yes
             return None
     write_session(session, spath, replace=True)
     (repo / "last_answers.local.json").write_text(json.dumps(
-        {"people": people, "device": device, "reference": reference, "software": software},
+        {"people": people, "device": device, "reference": reference, "software": software,
+         "gain": gain},
         indent=2), encoding="utf-8")
     return {"session": session, "path": spath, "per_file": per_file, "stim_pattern": stim_pattern,
             "stim_desc": stim_desc, "nostim": nostim, "people": people}
@@ -1865,6 +1948,8 @@ def main(argv=None) -> int:
     p_se.add_argument("--people", required=True, help="initials, comma-separated; first is responsible")
     for f in ("animal", "device", "system", "experiments", "reference", "software"):
         p_se.add_argument(f"--{f}", required=True)
+    p_se.add_argument("--gain", type=int, help="chip gain, a whole number from 1 (uV/count = 0.4166 / gain); "
+                      "leave out when the files give it (Lab Tools)")
     p_se.add_argument("--firmware", default="")
     p_se.add_argument("--notes", default="")
     add_stim(p_se)
@@ -1936,7 +2021,7 @@ def main(argv=None) -> int:
             s = build_session(a.files, regs, a.people.split(","), a.animal, a.device, a.system,
                               a.experiments.split("+"), a.reference, a.software,
                               stim_pattern=a.stim_pattern, stim_desc=a.stim_desc, nostim=a.nostim,
-                              firmware=a.firmware, notes=a.notes, stim_unk=a.stim_unk)
+                              firmware=a.firmware, notes=a.notes, stim_unk=a.stim_unk, gain=a.gain)
             path = write_session(s, Path(a.out) if a.out else default_session_path(a.files, s), a.replace)
             print(f"session file: {path}")
         elif a.cmd == "add":
